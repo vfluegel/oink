@@ -801,11 +801,13 @@ STRPM_SIMDSolver::run(int t_val, int k_val, int depth, int player)
     // opponent... PLUS ONE!
     t = t_val;
     h = depth + 1;  // FIXME: This is Guillermo's hack, the +1
-    k = k_val;  // Maybe possible: std::min(t + 2, h);
+    k = std::min(k_val, h);
 
-#ifndef NDEBUG
-    logger << "Strahler-tree parameters for player " << player << ": k = " << k << ", t = " << t << ", h = " << h << std::endl;
+#ifdef NDEBUG
+    if (trace)
 #endif
+        logger << "Strahler-tree parameters for player " << player << ": k = " << k << ", t = " << t << ", h = " << h
+               << ", queued k = " << k_val << std::endl;
 
     // Initialize progress measures using AoS layout.
     // Every node is set to the smallest leaf in the tree.
@@ -923,7 +925,7 @@ STRPM_SIMDSolver::run()
 
     int h_max = std::max(h0, h1);
     assert(h_max < 65535); // levels stored as uint16_t; 0xFFFF reserved for Top
-    int k_max = std::min(t_max + 2, h_max);
+    int k_max = std::min(t_max + 2, h_max + 1); // host height is depth + 1
 
     // Representable region of the SIMD encoding. Even with the uint16
     // unification, bitstrings are hard-capped at 8 bits (the mask/countl_one
@@ -957,7 +959,7 @@ STRPM_SIMDSolver::run()
         std::pair<int,int>,
         std::vector<std::pair<int,int>>,
         SizeCompare
-    > pq { SizeCompare { h_max } };
+    > pq { SizeCompare { h_max + 1 } };
     */
 
     // Keep track of already tried combinations
@@ -975,7 +977,6 @@ STRPM_SIMDSolver::run()
     while (!pq.empty()) {
         // Step 1: Get values
         auto [k_val, t_val] = pq.top();
-        pq.pop();
 
         // Step 2: Reset the game - we want to know whether this combination can solve the game on its own
         lift_count = 0, lift_attempt = 0;
@@ -986,8 +987,9 @@ STRPM_SIMDSolver::run()
         reset_to_initial(initial_disabled);
 #endif
 
+        const uint64_t before = game.count_unsolved();
 #ifndef NDEBUG
-        logger << "Currently unsolved: " << game.count_unsolved() << std::endl;
+        logger << "Currently unsolved: " << before << std::endl;
 #endif
 
         // Step 3: Actually do the solving
@@ -1035,7 +1037,11 @@ STRPM_SIMDSolver::run()
             logger << "Solved with k = " << k_val << ", t = " << t_val << std::endl;
             break;
         }
-        else if (k_val < k_max or t_val < t_max)
+        // Keep the current pair while it makes progress on the remaining game.
+        if (!ALWAYS_RESET and c < before) continue;
+
+        pq.pop();
+        if (k_val < k_max or t_val < t_max)
         {
             std::pair<int, int> candidate {k_val + 1, t_val};
             if (k_val + 1 <= k_max and already_tried.find(candidate) == already_tried.end())
