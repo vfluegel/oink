@@ -223,6 +223,21 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
         # THERE IS A BUG IN MSPM -- disable test for now, but it needs to be solved
         #  add_test(NAME TestSolverMSPM COMMAND test_solvers ${CMAKE_CURRENT_SOURCE_DIR}/tests --mspm)
         add_test(NAME TestSolverSSPM COMMAND test_solvers ${CMAKE_CURRENT_SOURCE_DIR}/tests --sspm)
+        # Either queue tie order retries the first productive pair after attracting the exit path.
+        set(pass_t1 "player 0: k = 2, t = 1, h = 2")
+        set(pass_t2 "player 0: k = 2, t = 2, h = 2")
+        # The priority-2 self-loop sets unequal heights and the odd cycle needs (3,2).
+        set(short_host "player 1: k = 2, t = 2, h = 2, queued k = 3")
+        set(tall_host "player 0: k = 3, t = 2, h = 3, queued k = 3")
+        foreach(solver strpm strpm-simd)
+            add_test(NAME TestSearch-${solver} COMMAND solve --${solver} --no -t -v -i ${CMAKE_CURRENT_SOURCE_DIR}/test/strpm-search.pg)
+            set_tests_properties(TestSearch-${solver} PROPERTIES
+                PASS_REGULAR_EXPRESSION "(${pass_t1}.*${pass_t1}|${pass_t2}.*${pass_t2}).*Solved with k = 2, t = [12]\n.*solution verified")
+
+            add_test(NAME TestSearchClamp-${solver} COMMAND solve --${solver} --no -t -v -i ${CMAKE_CURRENT_SOURCE_DIR}/test/strpm-unequal-heights.pg)
+            set_tests_properties(TestSearchClamp-${solver} PROPERTIES
+                PASS_REGULAR_EXPRESSION "${short_host}.*${tall_host}.*Solved with k = 3, t = 2\n.*solution verified")
+        endforeach()
         add_test(NAME TestSolverQPT COMMAND test_solvers ${CMAKE_CURRENT_SOURCE_DIR}/tests --qpt)
         add_test(NAME TestSolverBSSPM COMMAND test_solvers ${CMAKE_CURRENT_SOURCE_DIR}/tests --bsspm)
         add_test(NAME TestSolverBQPT COMMAND test_solvers ${CMAKE_CURRENT_SOURCE_DIR}/tests --bqpt)
