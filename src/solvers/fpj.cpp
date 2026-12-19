@@ -16,8 +16,8 @@
 
 #include <cassert>
 #include <cstring>
-#include <queue>
-#include <stack>
+#include <vector>
+#include <type_traits>
 
 #include "fpj.hpp"
 
@@ -32,318 +32,312 @@ FPJSolver::~FPJSolver()
 }
 
 /**
- * Variation 1: greedy justification
+ * Fixpoint iteration with justifications.
+ *
+ * Vertices are processed in blocks of consecutive (enabled) vertices with the same parity.
+ * A vertex is justified when its current evaluation (winner and strategy) is known to be
+ * consistent; justified vertices are skipped. When a block contains new distractions, the
+ * justified vertices of the old winner that depend on them are reset, and solving continues
+ * at the lowest reset vertex. Justifications for the new winner remain valid.
+ *
+ * - greedy: every evaluated vertex is justified immediately (variation 1);
+ * - otherwise: only new distractions are justified immediately, and the other evaluated
+ *   vertices of a block are justified when the block ends without new distractions.
  */
+template<bool ReuseWitness, bool SkipCleanResets, bool PreserveBatch>
 void
-FPJSolver::runSeqGreedy()
+FPJSolver::solveSeq(bool greedy)
 {
+    const int n = nodecount();
+
     /**
      * Allocate and initialize data structures
      */
 
-    int *strategy = new int[nodecount()]; // the current strategy
-    bitset justified(nodecount()); // whether a vertex is justified
-    bitset distraction(nodecount()); // whether a vertex is won by the opponent
+    std::vector<int> strategy(n, -1); // the current strategy
+    bitset justified(n);   // whether a vertex is justified
+    bitset distraction(n); // whether a vertex is won by the opponent
+    bitset parity(n);      // the parity of every vertex's priority
+    for (int v=0; v<n; v++) parity[v] = priority(v)&1;
+    const bitset enabled = ~disabled;
 
-    bitset parity(nodecount()); // optimization: precompute the parity of every vertex's priority
-    for (int v=0; v<nodecount(); v++) parity[v] = priority(v)&1;
+    // won[pl][v]: v is enabled and currently won by pl (one bit test per edge)
+    bitset won[2];
+    won[1] = parity;
+    won[1] -= disabled;
+    won[0] = ~parity;
+    won[0] -= disabled;
 
-    uintqueue Q(nodecount());
-
-    /**
-     * Initialize loop
-     */
-
-    bool blockchanged = false; // did the current block change (new distractions)
-    int cur_parity = parity[0]; // parity of current block
-    int i = 0; // the current vertex
-
-    for (;;) {
-        /**
-         * First detect if we are at the end of a block (vertices of same parity)
-         */
-        bool blockended = false;
-        if (i == nodecount()) {
-            blockended = true;
-        } else {
-            if (disabled[i]) { i++; continue; }
-            if (parity[i] != cur_parity) blockended = true;
+    auto makeDistraction = [&](int v) {
+        const int par = parity.test(v);
+        distraction.set(v);
+        won[par].reset(v);
+        won[1-par].set(v);
+    };
+    auto clearDistraction = [&](int v) {
+        if constexpr (SkipCleanResets) {
+            if (!distraction[v]) return;
         }
+        const int par = parity.test(v);
+        distraction.reset(v);
+        won[1-par].reset(v);
+        won[par].set(v);
+    };
 
-        if (blockended) {
-            if (blockchanged) {
-                /**
-                 * We have to reset all justified vertices that are now no longer justified...
-                 */
-                while (!Q.empty()) {
-                    const int v = Q.pop();
-                    for (auto curedge = ins(v); *curedge != -1; curedge++) {
-                        const int from = *curedge;
-                        if (justified[from]) {
-                            if (strategy[from] == -1 or strategy[from] == v) {
-#ifndef NDEBUG
-                                if (trace >= 2) logger << "\033[31;1mresetting\033[m " << label_vertex(from) << std::endl;
-#endif
-                                justified[from] = false;
-                                distraction[from] = false; // reset it
-                                Q.push(from);
-                                if (from < i) i = from; // afterwards, continue at lowest unjustified vertex
-                            }
-                        }
-                    }
-                }
-#ifndef NDEBUG
-                if (trace) logger << "restarting after finding distractions of prio " << priority(i-1) << std::endl;
-#endif
-                iterations++;
-                blockchanged = false;
-            }
-
-            if (i == nodecount()) break; // in case the last block didn't result in unjustifications
-
-            // continue with the new block, update the current parity
-            cur_parity = parity[i];
-        }
-
-        // if the current vertex is justified, we don't need to check it
-        if (justified[i]) { i++; continue; }
-        justified[i] = true;
-
-        // compute one step winner of <i> and update the strategy
-        int onestep_winner, str = -1;
-        if (owner(i) == 0) {
-            // see if player Even can go to a vertex currently good for Even
-            onestep_winner = 1;
-            for (auto curedge = outs(i); *curedge != -1; curedge++) {
-                int to = *curedge;
-                if (disabled[to]) continue;
-                const int winner_to = parity[to] ^ distraction[to];
-                if (winner_to == 0) {
-                    // good for player Even
-                    onestep_winner = 0;
-                    // and set the strategy
-                    str = to;
-                    break;
-                }
-            }
-        } else {
-            // see if player Odd can go to a vertex currently good for Odd
-            onestep_winner = 0;
-            for (auto curedge = outs(i); *curedge != -1; curedge++) {
-                int to = *curedge;
-                if (disabled[to]) continue;
-                const int winner_to = parity[to] ^ distraction[to];
-                if (winner_to == 1) {
-                    // good for player Odd
-                    onestep_winner = 1;
-                    // and set the strategy
-                    str = to;
-                    break;
-                }
-            }
-        }
-
-        strategy[i] = str;
-
-        // evaluation stays the same
-        if (cur_parity != onestep_winner) {
-            Q.push(i); // add to the Queue, because all justified predecessors are now invalid
-            distraction[i] = true;
-            blockchanged = true;
-#ifndef NDEBUG
-            if (trace >= 2) {
-                logger << "\033[38;5;165;1mjustified*\033[m " << label_vertex(i);
-                if (strategy[i] != -1) logger << " => " << label_vertex(strategy[i]);
-                logger << std::endl;
-            }
-#endif
-        } else {
-#ifndef NDEBUG
-            if (trace >= 2) {
-                logger << "\033[38;5;165;1mjustified\033[m " << label_vertex(i);
-                if (strategy[i] != -1) logger << " => " << label_vertex(strategy[i]);
-                logger << std::endl;
-            }
-#endif
-        }
-
-        i++;
-    }
-
-    // done
-    for (int v=0; v<nodecount(); v++) {
+    // blockend[v]: for an enabled vertex v, the first enabled vertex after v with the other
+    // parity (or n); disabled vertices do not end a block
+    std::vector<int> blockend(n, n);
+    for (int v=n-1, next=n; v>=0; v--) {
         if (disabled[v]) continue;
-        const int winner = parity[v] ^ distraction[v];
-        Solver::solve(v, winner, winner == owner(v) ? strategy[v] : -1);
+        if (next == n) blockend[v] = n;
+        else if (parity[next] != parity[v]) blockend[v] = next;
+        else blockend[v] = blockend[next];
+        next = v;
     }
 
-    // free allocated data structures
-    delete[] strategy;
+    uintqueue Q(n);
 
-    logger << "solved with " << iterations << " iterations." << std::endl;
-}
+    // Activate dependency tracking only after substantial low-yield scanning.
+    std::uint64_t scan_work = 0, scan_changes = 0;
+    bool track_changes = false;
+    bitset dirty, dirty_words;
+    auto markDirty = [&](int v) {
+        if (!disabled[v] && !justified[v]) {
+            dirty.set(v);
+            dirty_words.set(v >> 6);
+        }
+    };
 
+    const uint64_t *J = justified.data();
+    const uint64_t *EN = enabled.data();
 
-void
-FPJSolver::runSeq()
-{
-    /**
-     * Allocate and initialize data structures
-     */
-
-    int *strategy = new int[nodecount()]; // the current strategy
-    bitset justified(nodecount()); // whether a vertex is justified
-    bitset distraction(nodecount()); // whether a vertex is won by the opponent
-
-    bitset parity(nodecount()); // optimization: precompute the parity of every vertex's priority
-    for (int v=0; v<nodecount(); v++) parity[v] = priority(v)&1;
-
-    uintqueue Q(nodecount());
-
-    /**
-     * Initialize loop
-     */
+    // find the first enabled vertex
+    int i = 0;
+    while (i < n and disabled[i]) i++;
 
     bool blockchanged = false; // did the current block change (new distractions)
-    int cur_parity = parity[0]; // parity of current block
-    int i = 0; // the current vertex
-    int blockstart = 0; // first vertex of the current block
+    int blockstart = i;        // first vertex of the current block
+    int cur_parity = i < n ? parity.test(i) : 0;
 
-    for (;;) {
+    while (i < n) {
+        const int end = blockend[i];
+
         /**
-         * First detect if we are at the end of a block (vertices of same parity)
+         * Evaluate the unjustified vertices in [i, end), 64 at a time, from the last to the
+         * first: in the file order of generated games a vertex mostly comes before its
+         * successors, so a change then reaches its predecessors in the same pass
          */
-        bool blockended = false;
-        if (i == nodecount()) {
-            blockended = true;
-        } else {
-            if (disabled[i]) { i++; continue; }
-            if (parity[i] != cur_parity) blockended = true;
-        }
+        auto evaluate = [&](auto tracked) __attribute__((always_inline)) {
+            constexpr bool TrackChanges = decltype(tracked)::value;
+            const int last_word = (end - 1) >> 6;
+            const int first_word = i >> 6;
+            auto prevWord = [&](int word) {
+                if constexpr (TrackChanges) {
+                    if (word < first_word) return word;
+                    const auto prev = dirty_words[word] ? size_t(word) : dirty_words.find_prev(word);
+                    return prev == bitset::npos || int(prev) < first_word ? first_word-1 : int(prev);
+                } else return word;
+            };
+            for (int w = prevWord(last_word); w >= first_word; w = prevWord(w-1)) {
+                uint64_t bits = EN[w] & ~J[w];
+                if constexpr (TrackChanges) bits &= dirty.data()[w];
+                if (w == (i >> 6)) bits &= ~uint64_t(0) << (i & 63);
+                if (w == last_word and (end & 63) != 0) bits &= (uint64_t(1) << (end & 63)) - 1;
 
-        if (blockended) {
-            if (blockchanged) {
-                /**
-                 * We have to reset all justified vertices that are now no longer justified...
-                 */
-                while (!Q.empty()) {
-                    const int v = Q.pop();
-                    for (auto curedge = ins(v); *curedge != -1; curedge++) {
-                        const int from = *curedge;
-                        if (disabled[from]) continue;
-                        if (justified[from]) {
-                            if (strategy[from] == -1 or strategy[from] == v) {
-#ifndef NDEBUG
-                                if (trace >= 2) logger << "\033[31;1mresetting\033[m " << label_vertex(from) << std::endl;
-#endif
-                                justified[from] = false;
-                                distraction[from] = false; // reset it
-                                Q.push(from);
-                                if (from < i) i = from; // afterwards, continue at lowest unjustified vertex
+                while (bits) {
+                    const int v = (w << 6) + 63 - intrinsics::countl_zero64(bits);
+                    bits &= ~(uint64_t(1) << (v & 63));
+                    if constexpr (TrackChanges) dirty.reset(v);
+                    else if constexpr (ReuseWitness) ++scan_work;
+
+                    if (greedy) justified.set(v);
+
+                    // compute one step winner of <v> and update the strategy
+                    const int pl = owner(v);
+                    const uint64_t *good = won[pl].data();
+                    // Try the old move if its target still has the owner's value.
+                    int str = ReuseWitness ? strategy[v] : -1;
+                    if (str == -1 || !((good[str >> 6] >> (str & 63)) & 1)) {
+                        str = -1;
+                        for (auto curedge = outs(v); *curedge != -1; curedge++) {
+                            const int to = *curedge;
+                            if ((good[to >> 6] >> (to & 63)) & 1) {
+                                str = to;
+                                break;
                             }
                         }
+                        strategy[v] = str;
                     }
-                }
-#ifndef NDEBUG
-                if (trace) logger << "restarting after finding distractions of prio " << priority(i-1) << std::endl;
-#endif
-                iterations++;
-                blockchanged = false;
-                if (i > blockstart) i = blockstart;
-            } else {
-                // We now know that the current strategy of all unjustified vertices of the block is justified
-                for (int v=blockstart; v<i; v++) {
-                    if (!disabled[v] and !justified[v]) {
-                        justified[v] = true;
+                    const int onestep_winner = str == -1 ? 1 - pl : pl;
+
+                    if (cur_parity != onestep_winner) {
+                        Q.push(v); // add to the Queue, because all justified predecessors are now invalid
+                        makeDistraction(v);
+                        if (!greedy) justified.set(v);
+                        if constexpr (TrackChanges) {
+                            for (auto edge=ins(v); *edge!=-1; ++edge) {
+                                const int from=*edge;
+                                markDirty(from);
+                                if ((from >> 6)==w && from<v && from>=i && !disabled[from] && !justified[from])
+                                    bits |= uint64_t(1) << (from&63);
+                            }
+                        } else if constexpr (ReuseWitness) ++scan_changes;
+                        blockchanged = true;
 #ifndef NDEBUG
                         if (trace >= 2) {
-                            logger << "\033[38;5;165;1mjustified\033[m " << label_vertex(v);
+                            logger << "\033[38;5;165;1mjustified*\033[m " << label_vertex(v);
                             if (strategy[v] != -1) logger << " => " << label_vertex(strategy[v]);
                             logger << std::endl;
                         }
 #endif
                     }
-                }
-            }
-
-            if (i == nodecount()) break; // in case the last block didn't result in unjustifications
-
-            // continue with the new block, update the current parity
-            cur_parity = parity[i];
-            blockstart = i;
-        }
-
-        // if the current vertex is justified, we don't need to check it
-        if (justified[i]) {
-            i++;
-            continue;
-        }
-
-        // compute one step winner of <i> and update the strategy
-        int onestep_winner, str = -1;
-        if (owner(i) == 0) {
-            // see if player Even can go to a vertex currently good for Even
-            onestep_winner = 1;
-            for (auto curedge = outs(i); *curedge != -1; curedge++) {
-                int to = *curedge;
-                if (disabled[to]) continue;
-                const int winner_to = parity[to] ^ distraction[to];
-                if (winner_to == 0) {
-                    // good for player Even
-                    onestep_winner = 0;
-                    // and set the strategy
-                    str = to;
-                    break;
-                }
-            }
-        } else {
-            // see if player Odd can go to a vertex currently good for Odd
-            onestep_winner = 0;
-            for (auto curedge = outs(i); *curedge != -1; curedge++) {
-                int to = *curedge;
-                if (disabled[to]) continue;
-                const int winner_to = parity[to] ^ distraction[to];
-                if (winner_to == 1) {
-                    // good for player Odd
-                    onestep_winner = 1;
-                    // and set the strategy
-                    str = to;
-                    break;
-                }
-            }
-        }
-
-        strategy[i] = str;
-
-        // evaluation stays the same
-        if (cur_parity != onestep_winner) {
-            Q.push(i); // add to the Queue, because all justified predecessors are now invalid
-            distraction[i] = true;
-            justified[i] = true;
-            blockchanged = true;
 #ifndef NDEBUG
-            if (trace >= 2) {
-                logger << "\033[38;5;165;1mjustified*\033[m " << label_vertex(i);
-                if (strategy[i] != -1) logger << " => " << label_vertex(strategy[i]);
-                logger << std::endl;
-            }
+                    else if (greedy and trace >= 2) {
+                        logger << "\033[38;5;165;1mjustified\033[m " << label_vertex(v);
+                        if (strategy[v] != -1) logger << " => " << label_vertex(strategy[v]);
+                        logger << std::endl;
+                    }
 #endif
+                }
+                if constexpr (TrackChanges) {
+                    dirty.data()[w] &= EN[w] & ~J[w];
+                    if (!dirty.data()[w]) dirty_words.reset(w);
+                }
+            }
+        };
+        if constexpr (ReuseWitness) {
+            if (!track_changes && scan_work >= 16*std::uint64_t(n) && scan_changes*8 < scan_work) {
+                dirty = enabled - justified;
+                dirty_words.resize(enabled.block_count());
+                for (size_t word=0; word<dirty.block_count(); ++word)
+                    if (dirty.data()[word]) dirty_words.set(word);
+                track_changes = true;
+            }
+            if (track_changes) evaluate(std::true_type{});
+            else evaluate(std::false_type{});
+        } else evaluate(std::false_type{});
+
+        /**
+         * The block ended
+         */
+        i = end;
+
+        if (blockchanged) {
+            /**
+             * We have to reset all justified vertices that are now no longer justified...
+             */
+            while (!Q.empty()) {
+                const int v = Q.pop();
+                // New distractions notify during evaluation. A reset notifies
+                // here after restoring its default hypothesis.
+                const bool notify_predecessors = track_changes && !distraction[v];
+                for (auto curedge = ins(v); *curedge != -1; curedge++) {
+                    const int from = *curedge;
+                    if (disabled[from]) continue;
+                    if constexpr (ReuseWitness) {
+                        if (notify_predecessors) markDirty(from);
+                    }
+                    if constexpr (PreserveBatch) {
+                        // All assignments in this batch justify the same new
+                        // winner. Delayed reset consolidation invalidates only
+                        // the old winner's closure (Lapauw thesis, Theorem 3.11).
+                        if (won[1-cur_parity][from]) continue;
+                    }
+                    if (justified[from]) {
+                        if (strategy[from] == -1 or strategy[from] == v) {
+#ifndef NDEBUG
+                            if (trace >= 2) logger << "\033[31;1mresetting\033[m " << label_vertex(from) << std::endl;
+#endif
+                            justified.reset(from);
+                            if constexpr (ReuseWitness) {
+                                if (track_changes) markDirty(from);
+                            }
+                            clearDistraction(from);
+                            Q.push(from);
+                            if (from < i) i = from; // afterwards, continue at lowest unjustified vertex
+                        }
+                    }
+                }
+            }
+#ifndef NDEBUG
+            if (trace) logger << "restarting after finding distractions of prio " << priority(end-1) << std::endl;
+#endif
+            iterations++;
+            blockchanged = false;
+            // non-greedy: the unjustified vertices of the block must be evaluated again
+            if (!greedy and i > blockstart) i = blockstart;
+        } else if (!greedy) {
+            /**
+             * We now know that the current strategy of all unjustified vertices of the block is
+             * justified: justified |= enabled on [blockstart, end)
+             */
+            uint64_t *JW = justified.data();
+            const int last = (end - 1) >> 6;
+            for (int w = blockstart >> 6; w <= last; w++) {
+                uint64_t mask = EN[w];
+                if (w == (blockstart >> 6)) mask &= ~uint64_t(0) << (blockstart & 63);
+                if (w == last and (end & 63) != 0) mask &= (uint64_t(1) << (end & 63)) - 1;
+#ifndef NDEBUG
+                if (trace >= 2) {
+                    for (uint64_t m = mask & ~JW[w]; m; m &= m - 1) {
+                        const int v = (w << 6) + intrinsics::countr_zero64(m);
+                        logger << "\033[38;5;165;1mjustified\033[m " << label_vertex(v);
+                        if (strategy[v] != -1) logger << " => " << label_vertex(strategy[v]);
+                        logger << std::endl;
+                    }
+                }
+#endif
+                JW[w] |= mask;
+                if constexpr (ReuseWitness) {
+                    if (track_changes) {
+                        dirty.data()[w] &= ~mask;
+                        if (!dirty.data()[w]) dirty_words.reset(w);
+                    }
+                }
+            }
         }
 
-        i++;
+        // Already justified blocks cannot change any hypothesis or strategy.
+        // Resume at the first enabled vertex that still needs justification.
+        if constexpr (PreserveBatch) {
+            if (i < n) {
+                int word = i >> 6;
+                uint64_t bits = (EN[word] & ~J[word]) & (~uint64_t(0) << (i & 63));
+                while (!bits && ++word < int(enabled.block_count())) bits = EN[word] & ~J[word];
+                const int next = bits ? (word << 6) + intrinsics::countr_zero64(bits) : n;
+                i = next < n ? next : n;
+            }
+        }
+        if (i == n) break;
+
+        // continue with the block of vertex i
+        cur_parity = parity.test(i);
+        blockstart = i;
     }
 
     // done
-    for (int v=0; v<nodecount(); v++) {
+    for (int v=0; v<n; v++) {
         if (disabled[v]) continue;
         const int winner = parity[v] ^ distraction[v];
         Solver::solve(v, winner, winner == owner(v) ? strategy[v] : -1);
     }
 
-    // free allocated data structures
-    delete[] strategy;
-
     logger << "solved with " << iterations << " iterations." << std::endl;
+}
+
+/**
+ * Variation 1: greedy justification
+ */
+void
+FPJSolver::runSeqGreedy()
+{
+    solveSeq<false, true, true>(true);
+}
+
+void
+FPJSolver::runSeq()
+{
+    solveSeq<true, false, true>(false);
 }
 
 void

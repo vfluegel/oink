@@ -17,6 +17,9 @@
 #ifndef FPI_HPP
 #define FPI_HPP
 
+#ifndef NDEBUG
+#include <mutex>
+#endif
 #include <queue>
 
 #include "oink/solver.hpp"
@@ -41,11 +44,42 @@ public:
     void run_par(lace_worker*);
 
 private:
+    template<bool Parallel, bool TrackChanges = false>
+    int updateBlockImpl(int i, int n);
+    void initState(void);
+    inline void markDirty(int v)
+    {
+        if (candidate[v]) {
+            dirty.set(v);
+            dirty_words.set(v >> 6);
+        }
+    }
+
+    // v is no longer a distraction: it is won by its parity again
+    inline void clearDistraction(int v)
+    {
+        const int par = parity[v];
+        distraction.reset(v);
+        won[1-par].reset(v);
+        won[par].set(v);
+    }
+
     unsigned long long iterations = 0;
     int *frozen;
     int *strategy;
     bitset parity;
     bitset distraction;
+    // derived state, kept consistent with parity/distraction/frozen/disabled:
+    bitset won[2];    // won[pl][v]: v is enabled and currently won by player pl
+    uint64_t scan_work = 0;
+    uint64_t scan_changes = 0;
+    bitset dirty_words; // words with affected candidates
+    bitset dirty;     // sequential candidates whose one-step winner may have changed
+    bool track_changes = false; // parallel iteration retains full block scans
+    bitset candidate; // v is enabled, not frozen and not a distraction
+#ifndef NDEBUG
+    std::mutex trace_mutex;
+#endif
 };
 
 }

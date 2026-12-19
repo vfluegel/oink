@@ -18,14 +18,17 @@
 #define GAME_HPP
 
 #include <cassert>
+#include <cstdint>
 #include <sstream>
+#include <unordered_set>
 #include <vector>
 #include <map>
 #include <memory>
-#include <boost/random/mersenne_twister.hpp>
-#include <boost/random/uniform_int_distribution.hpp>
+#include <random>
 
 #include <oink/bitset.hpp>
+#include <oink/solution.hpp>
+#include <oink/span.hpp>
 
 namespace pg {
 
@@ -71,6 +74,7 @@ public:
      */
     Game(int count, int ecount = -1);
 
+    /** Construct from adjacency lists. Throws std::runtime_error for a repeated edge. */
     Game(size_t nv, size_t ne, std::vector<int>& priorities, bitset& owners, std::vector<std::vector<int>>& edges, std::vector<std::string*>& labels);
 
     /**
@@ -130,25 +134,20 @@ public:
      */
     void vec_init(void); // initialize for manipulating vertices using the vectors
     void vec_finish(void); // finalize
-    bool vec_add_edge(int from, int to); // return true if changed
+    bool vec_add_edge(int from, int to); // return false if the edge already exists
     bool vec_remove_edge(int from, int to); // return true if changed
     bool vec_has_edge(int from, int to); // return true if exists
 
     /**
      * Check if a certain edge exists.
      */
-    bool has_edge(int from, int to);
+    bool has_edge(int from, int to) const;
 
     /**
      * Get the index of an edge in the edge array (or -1 if not found)
      * NOTE: uses the edge arrays.
      */
-    int find_edge(int from, int to);
-
-    /**
-     * Parse a [full or partial] pgsolver solution.
-     */
-    void parse_solution(std::istream &in);
+    int find_edge(int from, int to) const;
 
     /**
      * Write the game in pgsolver format to the stream <out>.
@@ -159,11 +158,6 @@ public:
      * Write the game as a DOT graph to the stream <out>.
      */
     void write_dot(std::ostream &out);
-
-    /**
-     * Write the (partial) solution in pgsolver format to the stream <out>.
-     */
-    void write_sol(std::ostream &out);
 
     /**
      * Sort the vertices in order of priority (low to high).
@@ -226,12 +220,14 @@ public:
      */
     void e_sizeup(void);
     void v_sizeup(void);
-    void v_resize(size_t newsize); // does not do cleaning up..?
+    /** Resize the vertex set. Shrinking removes edges incident to discarded vertices. */
+    void v_resize(size_t newsize);
 
     /**
      * Edge making helpers.
      */
     void e_start(int source);
+    /** Add a successor to the current vertex. Throws std::runtime_error for a repeated edge. */
     void e_add(int source, int target);
     void e_finish(void);
 
@@ -247,14 +243,11 @@ public:
     inline long edgecount() const { return n_edges; }
 
     /**
-     * Returns whether every vertex has dominion 0 or 1.
+     * The number of entries in the outgoing edge array (= nodecount() + edgecount(),
+     * counting the per-vertex -1 terminators). Used to size an edge-indexed
+     * multi-strategy.
      */
-    inline bool game_solved() const { return (unsigned)vertexcount() == solved.count(); }
-
-    /**
-     * Count and return how many vertices have dominion -1.
-     */
-    inline long count_unsolved() const { return vertexcount() - solved.count(); }
+    inline long edgeArraySize() const { return e_size; }
 
     /**
      * Create a new Game of the subgame of the vertices given in <selection>.
@@ -272,16 +265,6 @@ public:
      * That is, if vertex 5 here is mapped to vertex 2 in the subgame, then subgame_to_game[2] == 5.
      */
     std::unique_ptr<Game> extract_subgame(const bitset& mask, std::vector<int>& subgame_to_game);
-
-    /**
-     * Reset <solved>, <winner> and <strategy>.
-     */
-    void reset_solution();
-
-    /**
-     * Copy solution (<other> must be a subgame and have the same number of vertices)
-     */
-    void copy_solution(Game &other);
 
     /**
      * Copy the game.
@@ -320,9 +303,9 @@ public:
     /**
      * Get the "real" label of a vertex
      */
-    inline std::string* rawlabel(const int vertex) const
+    inline const std::string* rawlabel(const int vertex) const
     {
-        return _label[vertex];
+        return _label[vertex].empty() ? nullptr : &_label[vertex];
     }
 
     /**
@@ -331,12 +314,18 @@ public:
 
     inline const int* outedges() const
     {
-        return _outedges;
+        return _outedges.data();
     }
 
     inline const int* inedges() const
     {
-        return _inedges;
+        return _inedges.data();
+    }
+
+    // Offsets into inedges(), valid until the incoming edges are rebuilt.
+    inline const int* firstins() const
+    {
+        return _firstins.data();
     }
 
     inline int firstout(const int vertex) const
@@ -346,6 +335,7 @@ public:
 
     inline int firstin(const int vertex) const
     {
+        assert(!_firstins.empty()); // in-edges not built, see build_in_array
         return _firstins[vertex];
     }
 
@@ -369,81 +359,42 @@ public:
         return inedges() + firstin(vertex);
     }
 
+    /**
+     * Non-owning views over the outgoing/incoming edges of a vertex (without the
+     * -1 terminator). These wrap the same raw pointers returned by outs()/ins()
+     * and support range-based for; the raw pointer API above remains available
+     * for hot loops.
+     */
+    inline span<const int> out_edges(const int vertex) const
+    {
+        return span<const int>(outs(vertex), outcount(vertex));
+    }
+
+    inline span<const int> in_edges(const int vertex) const
+    {
+        return span<const int>(ins(vertex), incount(vertex));
+    }
+
     inline const std::vector<int> outvec(const int vertex) const
     {
         return _outvec[vertex];
     }
 
     /**
-     * Get the isSolved bitset. Currently this is used to initialize
-     * the set of remaining/solvewd vertices in the solvers
-     * @return the bitset of solved vertices
+     * Build the incoming-edge array together with a parallel "in -> out" map:
+     * inToOut()[s] is the out-edge array index of the edge whose incoming-edge
+     * slot is <s> (i.e. inedges()[s] == source, and the edge is source -> w).
+     * This lets a solver that walks ins(w) prune the corresponding strategy edge
+     * in O(1) instead of scanning the source's outgoing edges. Used by fpjm.
      */
-    [[nodiscard]] const bitset& getSolved() const
-    {
-        return solved;
-    }
+    // Opt in to reusing valid incoming counts; use the default after edge edits.
+    void build_in_to_out();
+    void build_in_to_out(bool reuse_incoming);
 
     /**
-     * Returns whether a vertex has been solved
-     * @param vertex the vertex
-     * @return whether it has been solved
+     * The in->out edge index map (see build_in_to_out). Indexed like inedges().
      */
-    [[nodiscard]] bool isSolved(int vertex) const
-    {
-        return solved[vertex];
-    }
-
-    /* TODO: some solvers currently want direct access to the int* with strategies
-       A better strategy is probably to factor this to a Solution class or have some
-       kind of move assignment to update the strategy... */
-    [[nodiscard]] int* getStrategy() const
-    {
-        return strategy;
-    }
-
-    /**
-     * If the vertex has been solved, returns the strategy if the winner is the owner.
-     * Otherwise, returns -1.
-     * @param vertex the vertex
-     * @return the strategy, or -1
-     */
-    [[nodiscard]] int getStrategy(int vertex) const
-    {
-        return strategy[vertex];
-    }
-
-    /**
-     * If the vertex has been solved, returns the winner of the vertex (0 or 1).
-     * @param vertex the vertex
-     * @return the winner, 0 or 1
-     */
-    [[nodiscard]] int getWinner(int vertex) const
-    {
-        return solved[vertex] ? (winner[vertex] ? 1 : 0) : -1;
-    }
-
-    /**
-     * Reset the game to some state previously stored.
-     * @param init_solved bitset of solved vertices
-     */
-    void reset_to_initial(bitset init_solved)
-    {
-        solved = init_solved;
-    }
-
-    /**
-     * Declare a vertex as solved, won by <winner> (0 or 1) with strategy <strategy>.
-     * @param vertex the vertex to set as solved/won
-     * @param winner the winner of the vertex, either 0 or 1
-     * @param strategy if the owner is the winner, then the strategy (next vertex to play to)
-     */
-    void solve(int vertex, int winner, int strategy)
-    {
-        this->solved[vertex] = true;
-        this->winner[vertex] = winner;
-        this->strategy[vertex] = owner(vertex) == winner ? strategy : -1;
-    }
+    [[nodiscard]] const int* inToOut() const { return _in_to_out.data(); }
 
     /**
      * Helper class for streaming to io streams (logging, etc.)
@@ -458,7 +409,7 @@ public:
             if (lv.v < 0 or lv.v >= lv.g.nodecount()) {
                 out << "<N/A>";
             } else {
-                std::string* l = lv.g.rawlabel(lv.v);
+                const std::string* l = lv.g.rawlabel(lv.v);
                 if (l == nullptr or l->empty()) out << lv.v << "/" << lv.g.priority(lv.v);
                 else out << *l;
             }
@@ -474,7 +425,7 @@ public:
      * @param v the vertex
      * @return a helper class
      */
-    _label_vertex label_vertex(int v)
+    _label_vertex label_vertex(int v) const
     {
         return _label_vertex(*this, v);
     }
@@ -486,35 +437,64 @@ private:
 
     long n_vertices;        // number of vertices
     long n_edges;           // number of edges
-    int *_priority;        // priority of each vertex
+    std::vector<int> _priority;  // priority of each vertex
     bitset _owner;         // owner of each vertex (1 for odd, 0 for even)
-    std::string **_label;  // (optional) vertex labels
+    std::vector<std::string> _label;  // vertex labels (empty string means no label)
 
-    int *_outedges;        // outgoing edges as array
-    int *_firstouts;       // first outgoing edge of each vertex
-    int *_outcount;        // outgoing edge count of each vertex
+    std::vector<int> _outedges;   // outgoing edges as array
+    std::vector<int> _firstouts;  // first outgoing edge of each vertex
+    std::vector<int> _outcount;   // outgoing edge count of each vertex
 
-    int *_inedges;         // incoming edges as array
-    int *_firstins;        // first incoming edge of each vertex
-    int *_incount;         // incoming edge count of each vertex
+    std::vector<int> _inedges;    // incoming edges as array (empty until build_in_array)
+    std::vector<int> _firstins;   // first incoming edge of each vertex
+    std::vector<int> _incount;    // incoming edge count of each vertex
+    std::vector<int> _in_to_out;  // scratch: in-edge slot -> out-edge index (built on demand)
 
-    std::vector<int> *_outvec; // outgoing edges as vector
+    std::vector<std::vector<int>> _outvec; // outgoing edges as vector (for construction)
+    std::unordered_set<int> _stream_successors; // used only for long lists in e_add
 
     bool is_ordered;       // records if the game is in-order
     size_t v_allocated;    // number of vertices allocated as virtual memory
     size_t e_allocated;    // number of edges allocated as virtual memory
     size_t e_size;         // number of entries used in edge array
 
-    bitset solved;         // set true if vertex solved
-    bitset winner;         // for solved vertices, set 1 if won by 1, else 0
-    int *strategy;         // strategy for winning vertices
-
     void unsafe_permute(int *mapping); // apply a reordering
+    static size_t grown_edge_capacity(size_t capacity)
+    {
+        return capacity + capacity/2 + 1;
+    }
+    void append_out(int target)
+    {
+        if (e_size == e_allocated) e_sizeup();
+        _outedges[e_size++] = target;
+    }
+    void e_add_unchecked(int source, int target);
+    void assert_unique_edges() const;
     
-    boost::random::mt19937 generator;
-    inline long rng(long low, long high) { return boost::random::uniform_int_distribution<> (low, high)(generator); }
+    std::mt19937 generator;
+
+    /**
+     * A uniform random number in [low, high]. std::uniform_int_distribution is not the
+     * same in every C++ library, so random games would differ between platforms. This
+     * computes what libstdc++ (GCC 11 and later) computes for std::mt19937 (Lemire's
+     * method), so every platform generates the same games as GCC on Linux.
+     */
+    inline long rng(long low, long high) {
+        const uint32_t range = uint32_t(high - low) + 1;
+        uint64_t product = uint64_t(uint32_t(generator())) * range;
+        uint32_t lowbits = uint32_t(product);
+        if (lowbits < range) {
+            const uint32_t threshold = uint32_t(-range) % range;
+            while (lowbits < threshold) {
+                product = uint64_t(uint32_t(generator())) * range;
+                lowbits = uint32_t(product);
+            }
+        }
+        return low + long(product >> 32);
+    }
 
     friend class PGParser;
+    friend class GameBuilder;
 };
 
 }

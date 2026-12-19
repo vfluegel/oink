@@ -19,18 +19,15 @@
 #include <iostream>
 #include <fstream>
 #include <sys/time.h>
+#include <unistd.h>
 
-#include <boost/algorithm/string/predicate.hpp>
-#include <boost/iostreams/categories.hpp>
-#include <boost/iostreams/filtering_stream.hpp>
-#include <boost/iostreams/filter/bzip2.hpp>
-#include <boost/iostreams/filter/gzip.hpp>
-
-#include "cxxopts.hpp" 
+#include "cxxopts.hpp"
 #include "oink/oink.hpp"
 #include "oink/solvers.hpp"
 #include "oink/pgparser.hpp"
 #include "verifier.hpp"
+#include "oink/io.hpp"
+#include "oink/version.hpp"
 #include "tools/getrss.h"
 
 using namespace pg;
@@ -49,66 +46,50 @@ static double t_start;
 
 /*------------------------------------------------------------------------*/
 
-// timestamp_filter adds a timestamp at the beginning of every line.
-namespace io = boost::iostreams;
-class timestamp_filter : public io::output_filter
+// timestamp_streambuf prefixes a timestamp to the beginning of every line
+// before forwarding to an underlying ostream.
+class timestamp_streambuf : public std::streambuf
 {
 public:
-    timestamp_filter() {}
-    struct category : io::output_filter::category, io::flushable_tag { };
+    explicit timestamp_streambuf(std::ostream& sink) : sink(sink) {}
 
-    template<typename Sink> bool put(Sink& snk, char c);
-    template<typename Device> void close(Device&);
-    template<typename Sink> bool flush(Sink& snk);
+protected:
+    int_type overflow(int_type ch) override
+    {
+        if (traits_type::eq_int_type(ch, traits_type::eof())) return ch;
+        const char c = traits_type::to_char_type(ch);
+        if (is_start) {
+            if (c == '\n') return ch;  // ignore consecutive endl
+            is_start = false;
+            char sz[16];
+            int n = snprintf(sz, sizeof(sz), "[% 8.2f] ", wctime() - t_start);
+            sink.write(sz, n);
+        }
+        sink.put(c);
+        if (c == '\n') is_start = true;
+        return ch;
+    }
+
+    int sync() override { sink.flush(); return sink ? 0 : -1; }
 
 private:
+    std::ostream& sink;
     bool is_start = true;
-    char sz[16];
-    const char* pos = NULL;
-    const char* end = NULL;
 };
 
-template<typename Sink>
-bool timestamp_filter::put(Sink& dest, char c)
+// An ostream that prefixes every line with a timestamp.
+class timestamp_ostream : public std::ostream
 {
-    if (is_start) {
-        if (c == '\n') return true;  // ignore consecutive endl
-        is_start = false;
-        pos = sz;
-        end = sz + snprintf(sz, 16, "[% 8.2f] ", wctime() - t_start);
-    }
+public:
+    explicit timestamp_ostream(std::ostream& sink)
+        : std::ostream(nullptr), buf(sink) { rdbuf(&buf); }
 
-    while (pos != end) {
-        if (!io::put(dest, *pos)) return false;
-        pos++;
-    }
-
-    if (!io::put(dest, c)) return false;
-    if (c == '\n') is_start = true;
-
-    return true;
-}
-
-template<typename Sink>
-bool timestamp_filter::flush(Sink& dest)
-{
-    while (pos != end) {
-        if (!io::put(dest, *pos)) return false;
-        pos++;
-    }
-
-    return io::flush(dest);
-}
-
-template<typename Device>
-void timestamp_filter::close(Device&)
-{
-    is_start = true;
-    pos = end = NULL;
-}
+private:
+    timestamp_streambuf buf;
+};
 
 // global variable so signal handlers can work with it
-io::filtering_ostream out;
+timestamp_ostream out(std::cout);
 
 /*------------------------------------------------------------------------*/
 
@@ -194,6 +175,7 @@ int main(int argc, char **argv)
     cxxopts::Options opts(argv[0], "Parity game solver");
     opts.add_options()
         ("help", "Print help")
+        ("version", "Print version and exit")
         ("t,trace", "Generate trace (with increasing verbosity)")
         ("v,verify", "Verify solution")
         ("p,print", "Print solution to stdout")
@@ -212,8 +194,9 @@ int main(int argc, char **argv)
         ("scc", "Iteratively solve bottom SCCs")
         ("s,solver", "Use given solver (--solvers for info)", cxxopts::value<std::string>())
         ("solvers", "List available solvers")
-        ("c,configure", "Additional configuration options for the solver", cxxopts::value<std::string>())
+        ("c,configure", "Solver-specific options (supported solvers/syntax: --solvers)", cxxopts::value<std::string>())
         ("w,workers", "Number of workers for parallel code", cxxopts::value<int>())
+        ("force-parallel", "Deprecated (has no effect)")
         ("z,timeout", "Number of seconds for timeout", cxxopts::value<int>())
         ;
 
@@ -224,10 +207,22 @@ int main(int argc, char **argv)
 
     /* Parse command line */
     opts.parse_positional(std::vector<std::string>({"input", "output"}));
-    auto options = opts.parse(argc, argv);
+    cxxopts::ParseResult options;
+    try {
+        options = opts.parse(argc, argv);
+    } catch (const cxxopts::exceptions::exception& e) {
+        std::cerr << e.what() << std::endl;
+        return 1;
+    }
 
     if (options.count("help")) {
         std::cout << opts.help() << std::endl;
+        return 0;
+    }
+
+    if (options.count("version")) {
+        std::cout << "oink " << pg::version() << std::endl;
+        std::cout << "compressed input: " << supported_input_formats() << std::endl;
         return 0;
     }
 
@@ -236,15 +231,31 @@ int main(int argc, char **argv)
         return 0;
     }
 
+    // pick the solver and check its options before reading the game
+    std::string solverid = "tl"; // default solver
+    if (options.count("solver")) {
+        solverid = options["solver"].as<std::string>();
+    } else {
+        for (const auto& id : Solvers::getSolverIDs()) {
+            if (options.count(id)) solverid = id;
+        }
+    }
+    if (!Solvers::getSolverIDs().count(solverid)) {
+        std::cerr << "unknown solver: " << solverid << std::endl;
+        return 1;
+    }
+    if (options.count("configure")) {
+        if (!Solvers::validateOptions(solverid, options["configure"].as<std::string>(), std::cerr)) return 1;
+    }
+
     /* Setup timestamp filter */
 
-    out.push(timestamp_filter());
-    out.push(std::cout);
 
     /**
      * STEP 1
      * Read the game that must be solved.
-     * (Supports bz2 and gz compression.)
+     * (Transparently decompresses .gz/.bz2/.xz when built with the
+     *  corresponding compression library.)
      */
 
     Game pg;
@@ -252,18 +263,16 @@ int main(int argc, char **argv)
     try {
         if (options.count("input")) {
             std::string filename = options["input"].as<std::string>();
-            io::filtering_istream in;
-            if (boost::algorithm::ends_with(filename, ".bz2")) in.push(io::bzip2_decompressor());
-            if (boost::algorithm::ends_with(filename, ".gz")) in.push(io::gzip_decompressor());
-            std::ifstream file(filename, std::ios_base::binary);
-            in.push(file);
-            // time it
+            // time opening (and, for compressed input, decompressing) the file
+            auto open_begin = wctime();
+            auto in = open_input(filename);
+            auto open_end = wctime();
+            out << "reading input took " << std::fixed << (open_end-open_begin) << " sec." << std::endl;
+            // time parsing
             auto begin = wctime();
-            //pg = PGParser::parse_pgsolver(in, options.count("no-loops") == 0 and options.count("no") == 0);
-            pg = PGParser::parse_pgsolver_renumber(in, options.count("no-loops") == 0 and options.count("no") == 0);
+            pg = PGParser::parse_pgsolver_renumber(*in, options.count("no-loops") == 0 and options.count("no") == 0);
             auto end = wctime();
             out << "parsing took " << std::fixed << (end-begin) << " sec." << std::endl;
-            file.close();
         } else {
             pg = PGParser::parse_pgsolver_renumber(std::cin, options.count("no-loops") == 0 and options.count("no") == 0);
         }
@@ -278,16 +287,26 @@ int main(int argc, char **argv)
      * Parse the (partial) solution.
      */
 
-    try {
-        if (options.count("sol")) {
+    // A partial solution (--sol) uses the vertex numbers of the input, so parse it
+    // now, before the game is sorted (STEP 4), and renumber it with the game.
+    pg::Solution presolution;
+    if (options.count("sol")) {
+        try {
+            presolution.resize(pg.nodecount());
             std::ifstream file(options["sol"].as<std::string>());
-            pg.parse_solution(file);
-            file.close();
+            parse_solution(pg, presolution, file);
             out << "solution parsed." << std::endl;
+        } catch (std::runtime_error &err) {
+            out << "parsing error: " << err.what() << std::endl;
+            return -1;
         }
-    } catch (std::runtime_error &err) {
-        out << "parsing error: " << err.what() << std::endl;
-        return -1;
+        // Check closure before reindexing so errors use the input vertex numbers.
+        try {
+            Verifier(pg, presolution, out).checkClosure();
+        } catch (const std::runtime_error &err) {
+            out << "invalid solution: " << err.what() << std::endl;
+            return -1;
+        }
     }
 
     /**
@@ -312,12 +331,20 @@ int main(int argc, char **argv)
     pg.sort(mapping);
     out << "parity game reindexed" << std::endl;
 
+    if (options.count("sol")) {
+        // <mapping> maps new to old vertex numbers; the solution moves from old to new
+        std::vector<int> inverse(pg.nodecount());
+        for (int i=0; i<pg.nodecount(); i++) inverse[mapping[i]] = i;
+        presolution.permute(inverse.data());
+    }
+
     /**
      * STEP 5
      * Configure the solver.
      */
 
-    Oink en(pg, out);
+    // pick the solver first: Oink builds the in-edges now, unless the solver never uses them
+    Oink en(pg, out, Solvers::needsInEdges(solverid));
     en.setTrace(options.count("t"));
 
     // preprocessing options
@@ -329,15 +356,7 @@ int main(int argc, char **argv)
     if (no or options.count("no-loops")) en.setRemoveLoops(false);
     if (no or options.count("no-wcwc")) en.setRemoveWCWC(false);
 
-    // solver
-    if (options.count("solver")) {
-        en.setSolver(options["solver"].as<std::string>());
-    } else {
-        en.setSolver("tl"); // default solver
-        for (const auto& id : Solvers::getSolverIDs()) {
-            if (options.count(id)) en.setSolver(id);
-        }
-    }
+    en.setSolver(solverid);
 
     // solving options
     if (options.count("scc")) en.setBottomSCC(true);
@@ -345,6 +364,23 @@ int main(int argc, char **argv)
 
     if (options.count("configure")) {
         en.setSolverOptions(options["configure"].as<std::string>());
+    }
+
+    // The partial solution (--sol, renumbered with the game) goes into Oink's
+    // solution; Oink picks up pre-solved vertices when run() is called. Its
+    // multi-strategy is kept (the edge layout is the same: sorting the game
+    // does not move the edges of a vertex), and fpim and fpjm add to it.
+    if (options.count("sol")) {
+        if (presolution.has_multi()) en.solution().init_multi(pg.edgeArraySize());
+        for (int v=0; v<pg.nodecount(); v++) {
+            if (!presolution.is_solved(v)) continue;
+            const int str = presolution.strategy(v);
+            en.solution().solve(v, presolution.winner(v), str);
+            if (str != -1 or !presolution.has_multi() or presolution.winner(v) != pg.owner(v)) continue;
+            for (int i = pg.firstout(v), end = i + pg.outcount(v); i < end; i++) {
+                if (presolution.has_edge_index(i)) en.solution().add_edge_index(i);
+            }
+        }
     }
 
     /**
@@ -359,7 +395,7 @@ int main(int argc, char **argv)
         en.run();
         double end = wctime();
         out << "total solving time: " << std::fixed << (end-begin) << " sec." << std::endl;
-    } catch (pg::Error &err) {
+    } catch (const std::exception &err) {
         out << "solving error: " << err.what() << std::endl;
         return -1;
     }
@@ -372,7 +408,8 @@ int main(int argc, char **argv)
     if (options.count("v")) {
         try {
             out << "verifying solution..." << std::endl;
-            Verifier v(pg, out);
+            pg.ensure_sorted(); // Verifier requires a game sorted by priority
+            Verifier v(pg, en.solution(), out);
             double vbegin = wctime();
             v.verify(true, true, true);
             double vend = wctime();
@@ -392,13 +429,18 @@ int main(int argc, char **argv)
      * Revert reindex if we need to output.
      */
 
-    if (options.count("output") or options.count("p")) pg.permute(mapping);
+    // Take a copy of the (Oink-owned) solution; revert the reindex on both the
+    // game and the solution together so output is in the input numbering.
+    pg::Solution sol = en.solution();
+    if (options.count("output") or options.count("p")) {
+        pg::permute(pg, sol, mapping); // permutes solution then game, in the safe order
+    }
 
     if (options.count("output")) {
         // write solution to file
         if (options.count("output")) {
             std::ofstream file(options["output"].as<std::string>());
-            pg.write_sol(file);
+            write_solution(pg, sol, file);
         }
     }
 
@@ -406,7 +448,7 @@ int main(int argc, char **argv)
         // print winning nodes
         bool banner = false;
         for (int i=0; i<pg.nodecount(); i++) {
-            if (pg.isSolved(i) and pg.getWinner(i) == 0) {
+            if (sol.is_solved(i) and sol.winner(i) == 0) {
                 if (!banner) out << "won by even:";
                 banner = true;
                 // out << " " << i; // << "(" << pg.priority(i) << ")";
@@ -416,7 +458,7 @@ int main(int argc, char **argv)
         if (banner) out << std::endl;
         banner = false;
         for (int i=0; i<pg.nodecount(); i++) {
-            if (pg.isSolved(i) and pg.getWinner(i) == 1) {
+            if (sol.is_solved(i) and sol.winner(i) == 1) {
                 if (!banner) out << "won by odd:";
                 banner = true;
                 out << " " << pg.label_vertex(i);

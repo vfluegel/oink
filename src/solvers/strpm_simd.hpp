@@ -17,7 +17,7 @@
 #ifndef STRPM_SIMD_HPP
 #define STRPM_SIMD_HPP
 
-#include "oink/solver.hpp"
+#include "strpm.hpp"
 #include <experimental/simd>
 #include <cstring>
 #include <cstddef>
@@ -102,12 +102,10 @@ static const simd_u16x8 LANE_INDICES{[](uint16_t i){ return i; }};
 
 static constexpr uint16_t TOP_SENTINEL = 0xFFFF;
 
-// Per-node progress-measure record.
-// Packing all four fields into one struct collapses the four separate SoA
-// vectors into a single contiguous allocation: one cache-line fetch
-// per to_tmp()/from_tmp() call instead of four.
+// Each node's fields are contiguous. At a 56-byte stride a record can
+// straddle two 64-byte cache lines.
 //
-// Layout (56 bytes, fits in one 64-byte cache line):
+// Layout:
 //   offset  0 :  bits[8]   — uint16_t, one bit-string value per SIMD lane
 //   offset 16 :  masks[8]  — uint16_t, which bit positions are occupied
 //   offset 32 :  levels[8] — uint16_t, tree depth per lane (0xFFFF == Top)
@@ -128,13 +126,13 @@ static_assert(offsetof(NodePM, nlanes) == 48);
 
 namespace pg {
 
-class STRPM_SIMDSolver : public Solver
+class STRPM_SIMDSolver : public STRPMBase
 {
 public:
     STRPM_SIMDSolver(Oink& oink, Game& game);
     virtual ~STRPM_SIMDSolver();
 
-    virtual void run();
+    void run() override;
 
 protected:
     /**
@@ -145,11 +143,7 @@ protected:
      */
     int k, t, h;
 
-    // AoS layout: one NodePM per node, all four fields contiguous.
-    // Each to_tmp()/from_tmp() call touches a single 56-byte region (one cache
-    // line) instead of four separate vectors at four different addresses.
     // Levels stored as uint16_t (values in [0, h-2], sentinel 0xFFFF for Top).
-    // h is asserted < 32767 at startup so uint16_t always suffices.
     std::vector<NodePM>   pm;
 
     simd_u16x8 tmp_bits;
@@ -165,13 +159,7 @@ protected:
     uintqueue Q;
     bitset dirty;
 
-    bool always_reset = false;
-
     uint64_t *lift_counters;
-
-    // Reusable buffer for collecting valid successors in lift(),
-    // pre-reserved to nodecount() to avoid per-call heap allocation.
-    std::vector<int> succs;
 
     // Copy pm[idx] into tmp
     inline void to_tmp(int idx) {
@@ -247,10 +235,10 @@ protected:
         return node;
     }
 
-    int lift_count = 0;
-    int lift_attempt = 0;
+    uint64_t lift_count = 0;
+    uint64_t lift_attempt = 0;
 
-    void run(int t_val, int k_val, int depth, int player);
+    void run(int t_val, int k_val, int depth, int player) override;
 };
 
 }

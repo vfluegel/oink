@@ -1,6 +1,9 @@
 # Oink
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
-[![CI testing](https://github.com/trolando/oink/actions/workflows/ci-build.yml/badge.svg)](https://github.com/trolando/oink/actions/workflows/ci-build.yml)
+[![Linux](https://github.com/trolando/oink/actions/workflows/linux.yml/badge.svg)](https://github.com/trolando/oink/actions/workflows/linux.yml)
+[![macOS](https://github.com/trolando/oink/actions/workflows/macos.yml/badge.svg)](https://github.com/trolando/oink/actions/workflows/macos.yml)
+[![Windows](https://github.com/trolando/oink/actions/workflows/windows.yml/badge.svg)](https://github.com/trolando/oink/actions/workflows/windows.yml)
+[![FreeBSD](https://github.com/trolando/oink/actions/workflows/freebsd.yml/badge.svg)](https://github.com/trolando/oink/actions/workflows/freebsd.yml)
 
 Oink is a modern implementation of parity game solvers written in C++.
 Oink aims to provide high-performance implementations of state-of-the-art
@@ -30,9 +33,12 @@ Oink implements various modern algorithms.
 Several of the algorithms can be run with multiple threads.
 These parallel algorithms use the work-stealing framework Lace.
 
+Solvers marked (e) are for experimental purposes: they are not the state-of-the-art solvers of their family.
+The interactive solver chooser of the test tools hides them by default.
+
 ### Tangle learning family
 
-The tangle learning algorithms are a focus of research for finding a polynomial-time algorithm to solve parity games.
+One research question for tangle learning is whether a polynomial number of tangle lifts suffices to solve every parity game.
 
 See also:  
 * Tom van Dijk (2018) [Attracting Tangles to Solve Parity Games](https://doi.org/10.1007/978-3-319-96142-2/_14). In: CAV 2018.
@@ -40,17 +46,17 @@ See also:
 Algorithm       | Description
 :-------------- | :-------------------------------------------------------------------------------------------------
 TL              | Tangle learning (standard variant)
+TLPAR           | (parallel) Tangle learning with parallel attraction
+TLJ             | Tangle learning with justifications (after Algorithm 7 of Lapauw, Bruynooghe and Denecker)
 RTL             | Recursive Tangle Learning (research variant)
-ORTL            | One-sided Recursive Tangle Learning (research variant)
-PTL             | Progressive Tangle Learning (research variant)
-SPPTL           | Single-player Progressive Tangle Learning (research variant)
-DTL             | Distance Tangle Learning (research variant based on 'good path length')
-IDTL            | Interleaved Distance Tangle Learning (interleaved variant of DTL)
+ORTL (e)        | One-sided Recursive Tangle Learning (research variant)
+DTL (e)         | Distance Tangle Learning (research variant based on 'good path length')
+IDTL (e)        | Interleaved Distance Tangle Learning (interleaved variant of DTL)
 TLQ             | Tangle Learning applied to the quasi-polynomial time recursive algorithm
 
 ### Fixpoint algorithms
 
-The fixpoint algorithms are based on a translation of parity games to a formula of the modal mu-calculus, which can be solved
+The FPI and FPJ families are based on a translation of parity games to a formula of the modal mu-calculus, which can be solved
 using a naive fixpoint algorithm. Despite its atrocious behavior on constructed hard games, for practical parity games
 they are among the fastest algorithms.
 The FPI algorithm has a scalable parallel implementation.
@@ -64,6 +70,8 @@ Algorithm       | Description
 FPI             | (parallel) Distraction Fixpoint Iteration (similar to APT algorithm and to Bruse/Falk/Lange)
 FPJ             | Fixpoint Iteration using Justifications
 FPJG            | Fixpoint Iteration using Justifications (greedy variant by TvD)
+FPIM            | Fixpoint Iteration that computes multi-strategies (all winning moves)
+FPJM            | Fixpoint Iteration using Justifications that computes multi-strategies
 
 ### Priority promotion family
 
@@ -80,10 +88,11 @@ Algorithm       | Description
 :-------------- | :-------------------------------------------------------------------------------------------------
 NPP             | Priority promotion (implementation by authors BDM)
 PP              | Priority promotion (basic algorithm)
-PPP             | Priority promotion PP+ (better reset heuristic)
-RR              | Priority promotion RR (even better reset heuristic)
-DP              | Priority promotion PP+ with the delayed promotion strategy
-RRDP            | Priority promotion RR with the delayed promotion strategy
+PPJ             | Priority promotion with justifications
+PPP (e)         | Priority promotion PP+ (better reset heuristic)
+RR (e)          | Priority promotion RR (even better reset heuristic)
+DP (e)          | Priority promotion PP+ with the delayed promotion strategy
+RRDP (e)        | Priority promotion RR with the delayed promotion strategy
 PPQ             | Pawel Parys's QP recursive algorithm augmented with priority promotion
 
 ### Zielonka's recursive algorithm
@@ -104,11 +113,14 @@ See also:
 Algorithm       | Description
 :-------------- | :-------------------------------------------------------------------------------------------------
 ZLK             | (parallel) Zielonka's recursive algorithm
-UZLK            | an unoptimized version of Zielonka for research purposes
-ZLKQ            | Quasi-polynomial time recursive algorithm (optimized implementation by TvD)
-ZLKPP-STD       | Zielonka's recursive algorithm (standard version, by Pawel Parys)
-ZLKPP-WAW       | Quasi-polynomial time recursive algorithm (Warsaw version, by Pawel Parys)
-ZLKPP-LIV       | Quasi-polynomial time recursive algorithm (Liverpool version, by Pawel Parys)
+ZLKJ            | Zielonka with justifications
+UZLK (e)        | an unoptimized version of Zielonka for research purposes
+ZLKQ (e)        | Quasi-polynomial time recursive algorithm (optimized implementation by TvD)
+ZLKW            | Quasi-polynomial time recursive algorithm (Warsaw version, implementation by TvD)
+ZLKWJ           | Quasi-polynomial time recursive algorithm with justifications (Warsaw version, implementation by TvD)
+ZLKPP-STD (e)   | Zielonka's recursive algorithm (standard version, by Pawel Parys)
+ZLKPP-WAW (e)   | Quasi-polynomial time recursive algorithm (Warsaw version, by Pawel Parys)
+ZLKPP-LIV (e)   | Quasi-polynomial time recursive algorithm (Liverpool version, by Pawel Parys)
 
 ### Strategy improvement
 
@@ -124,7 +136,7 @@ See also:
 Algorithm       | Description
 :-------------- | :-------------------------------------------------------------------------------------------------
 PSI             | (parallel) strategy improvement
-SSI             | symmetric strategy improvement
+SSI (e)         | symmetric strategy improvement
 
 ### Progress measures
 
@@ -140,24 +152,61 @@ The QPT ordered progress measures algorithm was published by Fearnley et al in S
 
 The bounded variants `BSSPM` and `BQPT` are an idea by Tom van Dijk and Marcin Jurdzinski.
 
+GPM lifts individual vertices, PMA uses attractors, and PMTL also learns tangles.
+Use `-c` to select small, ordered, succinct or Strahler measures (e.g. `--gpm -c small` or `--gpm-small`).
+The Strahler measures are the leaves of the Strahler-universal trees of Daviaud, Jurdziński and Thejaswini; the implementation is adapted from the STRPM solver by Vanessa Flügel and Guillermo A. Pérez (https://github.com/vfluegel/oink).
+
+With `-c energy`, all three solvers run in polynomial time. They limit the number of lifting rounds and use Extremal Prices (EP) to solve any remaining vertices.
+
 See also:
 * Marcin Jurdzinski (2000) [Small Progress Measures for Solving Parity Games](https://doi.org/10.1007/3-540-46541-3_24). In: STACS 2000.
 * Maciej Gazda, Tim Willemse (2015) [Improvement in Small Progress Measures](https://doi.org/10.4204/EPTCS.193.12). In: GandALF 2015.
 * John Fearnley, Sanjay Jain, Sven Schewe, Frank Stephan, Dominik Wojtczak (2017) [An ordered approach to solving parity games in quasi polynomial time and quasi linear space](https://doi.org/10.1145/3092282.3092286). In: SPIN 2017.
 * Marcin Jurdzinski, Ranko Lazic (2017) [Succinct progress measures for solving parity games](https://doi.org/10.1109/LICS.2017.8005092). In: LICS 2017.
+* Laure Daviaud, Marcin Jurdziński, K. S. Thejaswini (2020) [The Strahler Number of a Parity Game](https://doi.org/10.4230/LIPIcs.ICALP.2020.123). In: ICALP 2020.
 
 Algorithm       | Description
 :-------------- | :-------------------------------------------------------------------------------------------------
-TSPM            | Traditional small progress measures (standard variant without cycle acceleration)
-SPM             | Accelerated version of small progress measures (cycle acceleration variant by TvD)
-MSPM            | Maciej Gazda's modified small progress measures
-SSPM            | Quasi-polynomial time succinct progress measures
-BSSPM           | Quasi-polynomial time succinct progress measures (bounding variant by TvD and MJ, often faster)
-QPT             | Quasi-polynomial time ordered progress measures
-BQPT            | Quasi-polynomial time ordered progress measures (bounding variant by TvD and MJ, often faster)
+TSPM (e)        | Traditional small progress measures (standard variant without cycle acceleration)
+SPM (e)         | Accelerated version of small progress measures (cycle acceleration variant by TvD)
+MSPM (e)        | Small progress measures with strategies for both players from one measure (Gazda and Willemse's algorithm)
+SSPM (e)        | Quasi-polynomial time succinct progress measures
+BSSPM (e)       | Quasi-polynomial time succinct progress measures (bounding variant by TvD and MJ, often faster)
+QPT (e)         | Quasi-polynomial time ordered progress measures
+BQPT (e)        | Quasi-polynomial time ordered progress measures (bounding variant by TvD and MJ, often faster)
 STRPM           | Quasi-polynomial time succinct progress measures based on Strahler trees
 SSPM-SIMD       | Version of BSSPM using SIMD
 STRPM-SIMD      | Version of STRPM using SIMD
+GPM (e)         | Generic progress measures
+PMTL (e)        | Progress measures with tangle learning
+PMA (e)         | Progress measures with attractors
+EP (clipped)    | Polynomial-time Extremal Prices with a clipped energy measure
+EP (sign)       | Polynomial-time Extremal Prices with the winner-sign oracle
+
+The solvers `--strpm` and `--strpm-simd` try pairs of Strahler numbers `k` and bit budgets `t`,
+starting at `(1,1)`. They run Odd counters first, then Even counters at the same pair on
+any remaining vertices. The one-branch tree (`k = 1`) needs only one bit budget.
+
+By default the solvers keep solved dominions between pairs (shaving). After both passes,
+they defer a productive pair's retry to give a new pair a turn. If a larger budget at the
+same `k` also makes progress, they retry the cheaper pair until it stalls.
+
+Add `-c no-shaving` to start each new pair from the original subgame and skip retries.
+Combine it with an ordering using a comma, as in `oink --strpm -c approx,no-shaving game.pg`.
+
+* `-c ratio` (default) tries pairs that fit both players' tree heights first and orders
+  each group by the integer ratio of the larger parameter to the smaller.
+* `-c approx` estimates tree sizes, using cached recurrence values for budgets below four bits.
+* `-c size` computes tree sizes by recurrence.
+
+All three solvers hand any remaining vertices to tangle learning when they exhaust
+their bounds. For a game with `n` vertices and maximum priority `p`, let `b = floor(log2(n))`.
+
+* `--strpm` searches up to `k = min(b + 2, floor(p / 2) + 2)` and `t = max(1, b)`.
+  Each player's tree height includes the root.
+* `--strpm-simd` also limits `k` to 9 and `t` to 7. It goes directly to tangle learning
+  if `floor(p / 2) + 1 >= 65535`, since the 16-bit level value 65535 represents Top.
+* `--sspm-simd` tries bit budgets from 1 through `ceil(log2(n))`, clamped to 1–16 bits.
 
 ### Preprocessing
 
@@ -182,7 +231,9 @@ oink          | The main tool for solving parity games
 verify        | Small tool that just verifies a solution (can be done by Oink too)
 nudge         | Swiss army knife for transforming parity games
 dotty         | Small tool that just generates a .dot graph of a parity game
-test\_solvers | Main testing tool for parity game solvers and benchmarking
+test\_solvers | Main testing tool for parity game solvers (`-i` chooses the solvers interactively)
+bench\_solvers | Benchmarks the solvers: verified, repeated trials, a live table and resumable experiments ([guide](test/bench/README.md))
+multistrat    | Inspects and benchmarks the multi-strategy solvers FPIM and FPJM
 
 ### Game generators
 
@@ -199,7 +250,7 @@ counter\_rob   | SCC version of counter\_core.
 counter\_dtl   | Counterexample to the DTL solver
 counter\_ortl  | Counterexample to the ORTL solver
 counter\_symsi | Counterexample of Matthew Maat to (standard) symmetric strategy improvement
-tc             | Two binary counters generator (game family that is an exponential lower bound for many algorithms). See also Tom van Dijk (2019) [A Parity Game Tale of Two Counters](https://doi.org/10.4204/EPTCS.305.8). In: GandALF 2019.
+tc             | Two binary counters generator (game family that is an exponential lower bound for many algorithms). See also Tom van Dijk (2019) [A Parity Game Tale of Two Counters](https://doi.org/10.4204/EPTCS.305.8). In: GandALF 2019. With `--tangle-loop`, each high vertex is connected back to its own tangle.
 tc+            | TC modified to defeat the RTL solver
 
 ### Two binary counters
@@ -216,25 +267,49 @@ The two binary counters game family appears to be a quasi-polynomial lower bound
 * The progress measures variations SSPM, QPT
 
 Some algorithms can solve the two binary counters games in polynomial time:
-* The tangle learning algorithms RTL, ORTL, PTL, SPPTL, DTL, IDTL
+* The tangle learning algorithms RTL, ORTL, DTL, IDTL
 * The strategy improvement algorithm PSI
 * Unsure: the BSSPM and BQPT algorithms
 
 ## Usage
 
-Oink is compiled using CMake.
-Optionally, use `ccmake` to set options.
-By default, Oink does not compile the extra tools, only the library `liboink` and the main tools `oink` and `test_solvers`.
-Oink requires several Boost libraries.
+### Prerequisites
+
+- A C++17 compiler (GCC 9 or newer, or Clang) and CMake 3.14 or newer. On Windows, the library and the tests build with MSYS2.
+- CMake enables `--strpm-simd` and `--sspm-simd` when the standard library provides `<experimental/simd>`.
+  For local benchmarks, configure with `cmake -S . -B build -DOINK_BUILD_NATIVE=ON`
+  to tune the build for the current CPU. The default is off for portability.
+- [Lace](https://github.com/trolando/lace), the work-stealing framework used by the parallel solvers. By default CMake downloads it automatically with `git` during configuration, so the first build needs network access. To build offline, install Lace yourself and CMake will pick it up via `find_package(lace)`.
+- Optional: the `zlib`, `libbz2` and `liblzma` development packages enable transparent decompression of `.gz`, `.bz2` and `.xz` parity games. They are detected automatically; a missing library simply disables that input format.
+- Extremal Prices and the energy progress measures build by default. CMake uses installed Boost.Multiprecision
+  headers when available and otherwise downloads the [standalone header package](https://github.com/boostorg/multiprecision/releases/tag/Boost_1_92_0).
+  For an offline build, point `OINK_MULTIPRECISION_INCLUDE_DIR` at the directory containing
+  `boost/multiprecision/cpp_int.hpp`, or use `-DOINK_ENABLE_EP=OFF` to omit these solvers.
+
+### Building
+
+Oink uses an out-of-tree CMake build. By default it builds the library `liboink`, the main tool `oink`, the test runner `test_solvers`, the benchmark tool `bench_solvers` and the example program (use `ccmake` or `-D` options such as `OINK_BUILD_EXTRA_TOOLS=ON` to change this). Without `-DCMAKE_BUILD_TYPE=...` the build type defaults to `Release`; pass `-DCMAKE_BUILD_TYPE=Debug` for a debug build.
+
 ```
-mkdir build && cd build
-cmake .. && make
-ctest
+cmake -S . -B build
+cmake --build build -j
+ctest --test-dir build
 ```
+
+### Getting started
+
+Solve one of the bundled example games and verify the solution:
+
+```
+./build/oink -v examples/abcg_arbiter.tlsf.ehoa.pg
+```
+
+Add `-p` to print which vertices each player wins.
 
 Oink provides usage instructions via `oink --help`. Typically, Oink is provided a parity game either
 via stdin (default) or from a file. The file may be zipped using the gzip or bzip2 format, which is detected if the
 filename ends with `.gz` or `.bz2`.
+Each vertex in a PGSolver game must list each successor at most once, and Oink reports the vertex and successor if an edge is repeated.
 
 What you want?                          | But how then?
 :-------------------------------------- | :---------------------------------
@@ -244,7 +319,7 @@ To verify some solution:                | `oink -v game.pg.gz --sol game.sol`
 A typical call to Oink is: `oink [options] [solver] <filename> [solutionfile]`. This reads a parity game from `filename`, solves it with the chosen solver (default: `--tl`), then writes the solution to `<solutionfile>` (default: don't write).
 Typical options are:
 - `-v` verifies the solution after solving the game.
-- `-w <workers>` sets the number of worker threads for parallel solvers. By default, these solvers run their sequential version. Use `-w 0` to automatically determine the maximum number of worker threads.
+- `-w <workers>` sets the number of worker threads for parallel solvers. By default (`-w -1`), these solvers run their sequential version (tlpar runs tl). Use `-w 0` to automatically determine the maximum number of worker threads. With workers, parallel solvers use their parallel code on games of any size. `--force-parallel` is deprecated and has no effect.
 - `--inflate` and `--compress` inflate/compress the game before solving it.
 - `--scc` repeatedly solves a bottom SCC of the parity game.
 - `--no-wcwc`, `--no-loops` and `--no-single` disable preprocessors that eliminate winner-controlled winning cycles, self-loops and single-parity games. Use `--no` to disable all preprocessors.
@@ -253,6 +328,59 @@ Typical options are:
 - `--dot <dotfile>` writes a .dot file of the game as loaded.
 - `-p` writes the vertices won by even/odd to stdout.
 - `-t` (once or multiple times) increases verbosity level.
+
+## Using Oink as a library
+
+To solve games of any size in parallel, select a parallel solver and call `Oink::setWorkers` with 0 or a positive worker count. `Oink::setForceParallel` is deprecated and has no effect.
+
+After `cmake --install build`, Oink ships a CMake package and a pkg-config file, so a consuming project can use it directly:
+
+```cmake
+find_package(oink REQUIRED)
+target_link_libraries(my_app PRIVATE oink::oink)
+```
+
+A minimal end-to-end example — parse a parity game, solve it, and print the winner and strategy of each vertex — is in [`examples/simple.cpp`](examples/simple.cpp), which the build compiles to `oink-example-simple`:
+
+```
+./build/oink-example-simple examples/abcg_arbiter.tlsf.ehoa.pg
+```
+
+For complete standalone consumer projects (CMake and pkg-config), see `test/install/consumer-cmake` and `test/install/consumer-pkgconfig`.
+
+## Testing an external solver
+
+The `test_solvers` tool can run and **verify** an external solver — not only Oink's built-in ones — against a directory (or a list) of parity games. This is the easiest way to check your own solver for correctness against the bundled corpus.
+
+Use `--external name:command` (or `-e`), where `command` is how your solver is invoked, with two placeholders:
+
+- `%I` — **input**: the parity game (in PGSolver format) that `test_solvers` writes for each game.
+- `%O` — **output**: the file your solver must write its solution to.
+
+For every game, `test_solvers` writes the game to `%I`, runs your command, reads the solution back from `%O`, and verifies the winning regions and strategies. For example:
+
+```
+./build/test_solvers tests --external "mysolver:mysolver %I %O"
+./build/test_solvers tests -e "py:python3 solve.py %I %O"
+```
+
+`name` is just a label used in the report (the first `:` separates it from the command). You can list several `--external` solvers, and mix in built-in ones (e.g. add `--tl`) to compare in the same run.
+
+### Solution format
+
+Your solver reads a parity game in PGSolver format (the same format as the bundled `.pg` games) from `%I`, and writes a solution to `%O`. The solution has one line per vertex:
+
+```
+paritysol <count>;            # optional header line, ignored on input
+<vertex> <winner>;            # winner is 0 (Even) or 1 (Odd)
+<vertex> <winner> <strategy>; # include <strategy> only when the winner owns the vertex
+```
+
+`<strategy>` is the successor the winning player moves to; it is required exactly when `<winner>` equals the vertex's owner, and omitted otherwise. Every vertex must appear in the solution from an external solver.
+
+With `oink --sol`, the solution can be partial and omit vertices, but the solved part must be closed: each strategy move, and each move of a vertex that its owner loses, must lead to a solved vertex with the same winner.
+
+A multi-strategy (as found by `--fpim` and `--fpjm`) lists all winning moves of a vertex, separated by commas, like the successors in a game: `<vertex> <winner> <move>,<move>,...;`. A duplicate move counts once. The verifier checks that every listed move stays in the winner's region and that every play with these moves is won. PGSolver itself reads only single moves.
 
 ## Usage in Docker
 

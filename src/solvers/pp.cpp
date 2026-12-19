@@ -25,8 +25,22 @@
 
 namespace pg {
 
-PPSolver::PPSolver(Oink& oink, Game& game) : Solver(oink, game), Z(game.nodecount()), Q(game.nodecount())
+PPSolver::PPSolver(Oink& oink, Game& game)
+    : Solver(oink, game), Z(game.nodecount()), escape_witness(game.nodecount(), -1),
+      top_vertex(game.nodecount()-1)
 {
+    if (game.nodecount() > 0) entries.resize(game.priority(game.nodecount()-1)+1);
+}
+
+/**
+ * Returns true if no vertex with a priority higher than <p> is left, so there are no regions
+ * above <p>. Vertices are only ever disabled, so <top_vertex> only moves down.
+ */
+bool
+PPSolver::isTopmost(int p)
+{
+    while (top_vertex >= 0 and disabled[top_vertex]) top_vertex--;
+    return top_vertex >= 0 and priority(top_vertex) == p;
 }
 
 PPSolver::~PPSolver()
@@ -34,44 +48,43 @@ PPSolver::~PPSolver()
 }
 
 void
-PPSolver::attract(int prio)
+PPSolver::attract(int prio, size_t first)
 {
     const int pl = prio & 1;
     auto &rv = regions[prio];
 
-    // if queue is empty, then add all nodes in region[prio] to the queue
-    if (Q.empty()) for (int i : rv) Q.push(i);
-
-    // for every node in the queue, try to attract its predecessors
-    while (Q.nonempty()) {
-        // for every node in the queue...
-        int cur = Q.pop();
+    // The region members also form the FIFO. After a promotion, start at
+    // the newly appended members because the earlier ones were processed.
+    for (size_t i = first; i < rv.size(); ++i) {
+        const int cur = rv[i];
 
         // (this iteration is a hot spot...)
         for (auto curedge = ins(cur); *curedge != -1; curedge++) {
             int from = *curedge;
-            if (disabled[from] or region[from] > prio) {
-                // if not in the subgame of <prio>, skip
+            if (disabled[from] or region[from] >= prio) {
+                // if not in the subgame of <prio>, skip, but remember predecessors in higher
+                // regions: after a promotion, only they can be attracted
+                if (!disabled[from] and region[from] > prio) entries[prio].emplace_back(from, cur);
                 continue;
-            } else if (region[from] == prio) {
-                // if already in <prio>, check if escape without strategy
-                if (owner(from) == pl and strategy[from] == -1) strategy[from] = cur;
             } else if (owner(from) == pl) {
                 // if owned by same parity, attract to a-maximal region
                 rv.push_back(from);
                 region[from] = prio;
                 strategy[from] = cur;
-                Q.push(from);
 #ifndef NDEBUG
                 if (trace >= 3) logger << "\033[1;37mattracted \033[36m" << label_vertex(from) << " \033[37mto \033[36m" << prio << "\033[m (via " << label_vertex(cur) << ")" << std::endl;
 #endif
             } else {
+                // Regions and disabled vertices can change between attractions.
+                const int witness = escape_witness[from];
+                if (witness != -1 && !disabled[witness] && region[witness] < prio) continue;
                 // if owned by other parity, check all outgoing edges
                 bool can_escape = false;
                 for (auto curedge = outs(from); *curedge != -1; curedge++) {
                     int to = *curedge;
                     // if there is an escape, then it is not attracted
                     if (!disabled[to] and region[to] < prio) {
+                        escape_witness[from] = to;
                         can_escape = true;
                         break;
                     }
@@ -81,13 +94,30 @@ PPSolver::attract(int prio)
                 rv.push_back(from);
                 region[from] = prio;
                 strategy[from] = -1;
-                Q.push(from);
 #ifndef NDEBUG
                 if (trace >= 3) logger << "\033[1;37mforced \033[36m" << label_vertex(from)<< " \033[37mto \033[36m" << prio << "\033[m" << std::endl;
 #endif
             }
         }
     }
+    // Only original heads can lack a strategy. The priority index avoids
+    // revisiting the old target members after a promotion.
+    for (int v = inverse[prio]; v >= 0 && priority(v) == prio; --v) {
+        if (disabled[v] || region[v] != prio || owner(v) != pl || strategy[v] != -1) continue;
+        for (auto edge = outs(v); *edge != -1; ++edge) {
+            if (!disabled[*edge] && region[*edge] == prio) {
+                strategy[v] = *edge;
+                break;
+            }
+        }
+    }
+#ifndef NDEBUG
+    for (const int v : rv) {
+        if (!disabled[v] && region[v] == prio && owner(v) == pl && priority(v) != prio) {
+            assert(strategy[v] != -1);
+        }
+    }
+#endif
 }
 
 /**
@@ -105,23 +135,56 @@ PPSolver::promote(int from, int to)
             logger << " \033[37m" << label_vertex(n) << "\033[m";
         }
         logger << std::endl;
-    } else
-#endif
-    if (trace) {
+    } else if (trace) {
         logger << "\033[1;33mpromoted \033[36m" << from << " \033[37mto \033[36m" << to << "\033[m" << std::endl;
     }
+#endif
 
-    // promote all nodes of region <from> to region <to>, add them all to the queue (for attraction)
-    for (int i : regions[from]) {
-        region[i] = to;
-        Q.push(i);
-    }
+    // Promote and append the new attraction seeds to the target region.
+    for (int i : regions[from]) region[i] = to;
 
     regions[to].insert(regions[to].end(), regions[from].begin(), regions[from].end());
     regions[from].clear();
 
-    // attract from the newly promoted nodes
-    attract(to);
+    // The region <from> was closed under attraction, so only its predecessors in the regions
+    // between <from> and <to> can be attracted now: those with a lower region still have their
+    // escape below <from>. Attract them first, then continue from the newly attracted vertices.
+    const int pl = to&1;
+    auto &rv = regions[to];
+    const size_t first = rv.size();
+    for (const auto &entry : entries[from]) {
+        const int x = entry.first;
+        if (disabled[x]) continue;
+        const int r = region[x];
+        if (r == to) continue;
+        if (r > to) {
+            entries[to].push_back(entry); // still in a higher region
+            continue;
+        }
+        if (owner(x) == pl) {
+            rv.push_back(x);
+            region[x] = to;
+            strategy[x] = entry.second;
+            continue;
+        }
+        const int witness = escape_witness[x];
+        if (witness != -1 && !disabled[witness] && region[witness] < to) continue;
+        bool can_escape = false;
+        for (auto curedge = outs(x); *curedge != -1; curedge++) {
+            const int y = *curedge;
+            if (!disabled[y] and region[y] < to) {
+                escape_witness[x] = y;
+                can_escape = true;
+                break;
+            }
+        }
+        if (can_escape) continue;
+        rv.push_back(x);
+        region[x] = to;
+        strategy[x] = -1;
+    }
+    entries[from].clear();
+    attract(to, first);
 
     promotions++;
 }
@@ -142,6 +205,7 @@ PPSolver::resetRegion(int p)
         }
     }
     regions[p].clear();
+    entries[p].clear();
 }
 
 /**
@@ -152,7 +216,9 @@ bool
 PPSolver::setupRegion(int i, int p, bool mustReset)
 {
     // NOTE: a node can be "disabled" and in a region (after dominion attraction)
-    
+
+    entries[p].clear(); // the attraction below records them again for all members
+
     if (!mustReset) {
         // Check if we must reset anyway (because region is tainted)
         // When must a region be reset?
@@ -213,7 +279,12 @@ PPSolver::setDominion(int p)
 {
     // found a dominion
     const int pl = p&1;
+    // Without higher regions, the region was attracted in the whole remaining game, so the
+    // flush would attract nothing. The solved vertices stay in the queue of the next flush.
+    const bool topmost = isTopmost(p);
+#ifndef NDEBUG
     if (trace) logger << "\033[1;38;5;201mdominion \033[36m" << p << "\033[m";
+#endif
     for (int i : regions[p]) {
         assert(region[i] == p);
         assert(owner(i) != pl or (strategy[i] != -1 and region[strategy[i]] == p));
@@ -222,14 +293,17 @@ PPSolver::setDominion(int p)
 #endif
         Solver::solve(i, pl, owner(i) == pl ? strategy[i] : -1);
     }
+#ifndef NDEBUG
     if (trace) logger << std::endl;
-    Solver::flush();
+#endif
+    if (!topmost) Solver::flush();
 }
 
 int
 PPSolver::getRegionStatus(int i, int p)
 {
     const int pl = p&1;
+    int lowest = -1; // the lowest higher region an opponent vertex can escape to
 
     // check if the region is closed in the subgame
     for (int j=i; j>=0 && priority(j)==p; j--) {
@@ -246,14 +320,17 @@ PPSolver::getRegionStatus(int i, int p)
             for (auto curedge = outs(j); *curedge != -1; curedge++) {
                 int to =*curedge;
                 if (disabled[to]) continue;
-                if (region[to] < p) return -2; // open
+                const int r = region[to];
+                if (r < p) return -2; // open
+                if (r > p && (r < lowest || lowest == -1)) lowest = r;
             }
         }
     }
-    // closed in the subgame, so find lowest higher region for possible promotion
-    int lowest = -1;
+    // closed in the subgame; without higher regions it is a dominion
+    if (isTopmost(p)) return -1;
+    // find lowest higher region for possible promotion (the heads were scanned above)
     for (int j : regions[p]) {
-        if (owner(j) != pl) {
+        if (owner(j) != pl and priority(j) != p) {
             // losing node, find lowest higher ...
             for (auto curedge = outs(j); *curedge != -1; curedge++) {
                 int to = *curedge;

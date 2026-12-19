@@ -1,5 +1,19 @@
 /*
- * File prepared by Paweł Parys
+ * Copyright 2021 Paweł Parys
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * File prepared by Paweł Parys.
  */
 
 #include <stack>
@@ -251,7 +265,7 @@ void ZLKPPSolver::run() {
     int pow2 = 0;
     while ((1 << pow2) - 1 < nodecount())
         ++pow2;
-    bool reached_bottom_cur, reached_bottom_opo;
+    bool reached_bottom_cur = false, reached_bottom_opo = false;
     auto win = solve(max_priority, (1 << pow2) - 1, (1 << pow2) - 1, reached_bottom_cur, reached_bottom_opo);
 
     int player = max_priority % 2;

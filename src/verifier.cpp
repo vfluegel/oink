@@ -14,281 +14,285 @@
  * limitations under the License.
  */
 
-#include "verifier.hpp"
-
 #include <algorithm>
 #include <cassert>
-#include <deque>
-#include <fstream>
 #include <iostream>
-#include <limits>
-#include <queue>
+#include <fstream>
 #include <sstream>
-#include <stack>
 #include <string>
+#include <cstdint>
+#include <stdexcept>
+#include <vector>
+
+#include "verifier.hpp"
 
 using namespace std;
 
-namespace {
-
-void
-HoodOf(pg::Game& game, int src, std::ostream& logger) {
-  logger << "=> ";
-  for (const int* curedge = game.outs(src); *curedge != -1;
-       curedge++) {
-    int to = *curedge;
-    logger << game.label_vertex(to) << ",";
-  }
-  int strat = game.getStrategy(src);
-  if (strat != -1)
-    logger << " {strat says " << game.label_vertex(strat) << "}";
-  logger << std::endl;
-}
-
-bool
-processSCC(pg::Game& game,
-           std::vector<int>& res,
-           std::ostream& logger,
-           int* done,
-           int v,
-           int prio)
-{
-  int max_prio = -1;
-  int scc_size = 0;
-
-  for (auto it = res.rbegin(); it != res.rend(); it++) {
-    int n = *it;
-    if (game.priority(n) > max_prio)
-      max_prio = game.priority(n);
-    scc_size++;
-    done[n] = prio; // mark as done at prio
-    if (n == v)
-      break;
-  }
-
-  bool cycles = scc_size > 1 or game.getStrategy(v) == v or
-                (game.getStrategy(v) == -1 and game.has_edge(v, v));
-
-  if (cycles && (max_prio & 1) == (prio & 1)) {
-    /**
-     * Found! Report.
-     */
-    logger << "max_prio " << max_prio << " and prio " << prio << std::endl;
-    logger << "scc_size " << scc_size << std::endl;
-    logger << "plays a loop? " << (game.getStrategy(v) == v) << std::endl;
-    logger << "implicit loop? "
-           << (game.getStrategy(v) == -1 and game.has_edge(v, v)) << std::endl;
-    logger << "\033[1;31mscc where loser wins\033[m with priority \033[1;34m"
-           << max_prio << "\033[m\n";
-    for (auto it = res.rbegin(); it != res.rend(); it++) {
-      int n = *it;
-      logger << " (winner " << game.getWinner(n) << ", owner "
-             << game.owner(n) << ", prio " << game.priority(n)
-             << ") " << game.label_vertex(n);
-      HoodOf(game, n, logger);
-      if (n == v)
-        break;
-    }
-    logger << std::endl;
-    return true;
-  }
-  return false;
-}
-
-void
-tarjanSearch(pg::Game& game, bool even, bool odd, std::ostream& logger)
-{
-  const int n_vertices = game.vertexcount();
-
-  // Allocate datastructures for Tarjan search
-  int* done = new int[n_vertices];
-  int64_t* low = new int64_t[n_vertices];
-  for (int i = 0; i < n_vertices; i++) {
-    done[i] = -1;
-    low[i] = 0;
-  }
-
-  std::vector<int> res;
-  std::stack<int> st;
-
-  int64_t pre = 0;
-
-  for (int top = n_vertices - 1; top >= 0; top--) {
-    // only if a dominion
-    if (!game.isSolved(top))
-      continue;
-
-    const int prio_top = game.priority(top);
-    const int winner_top = game.getWinner(top);
-
-    // only compute SCC for a (probably) top vertex
-    if (winner_top == 0 and !even)
-      continue; // don't check even dominions
-    if (winner_top == 1 and !odd)
-      continue; // don't check odd dominions
-
-    // only try to find an SCC where the loser wins
-    if (winner_top == (prio_top & 1))
-      continue;
-
-    // only run the check if not yet done at priority <prio>
-    if (done[top] == prio_top)
-      continue;
-
-    // set <bot> (in tarjan search) to current pre
-    int64_t bot = pre;
-
-    // start the tarjan search at vertex <top>
-    st.push(top);
-
-    while (!st.empty()) {
-      int v = st.top();
-
-      /**
-       * When we see it for the first item, we assign the next number to it
-       * and add it to <res>.
-       */
-      if (low[v] <= bot) {
-        if (std::numeric_limits<decltype(pre)>::max() == pre)
-          throw std::runtime_error("Ran out of pre indices in Tarjan!");
-        low[v] = ++pre;
-        res.push_back(v);
-      }
-
-      /**
-       * Now we check all outgoing (allowed) edges.
-       * If seen earlier, then update "min"
-       * If new, then 'recurse'
-       */
-      int min = low[v];
-      bool pushed = false;
-      int wrapped[2] = { game.getStrategy(v), -1 };
-      for (const int* curedge = (game.getStrategy(v) != -1) ? wrapped
-                                                            : game.outs(v);
-           *curedge != -1;
-           curedge++) {
-        int to = *curedge;
-        // skip if to higher priority
-        if (game.priority(to) > prio_top)
-          continue;
-        // skip if already found scc (done[to] set to prio)
-        if (done[to] == prio_top)
-          continue;
-        // check if visited in this search
-        if (low[to] <= bot) {
-          // not visited, add to <st> and break!
-          // game.label_vertex(to) << std::endl;
-          st.push(to);
-          pushed = true;
-          break;
-        } else {
-          // visited, update min
-          if (low[to] < min)
-            min = low[to];
-        }
-      }
-      if (pushed)
-        continue; // we pushed a new vertex to <st>...
-
-      // there was no edge to a new vertex
-      // check if we are the root of a SCC
-      if (min < low[v]) {
-        // not the root (outgoing edge to lower ranked vertex)
-        low[v] = min;
-        st.pop();
-        continue;
-      }
-
-      /**
-       * We're the root!
-       * Now we need to figure out if we have cycles with p...
-       * Also, mark every vertex in the SCC as "done @ search p"
-       */
-      if (processSCC(game, res, logger, done, v, prio_top)) {
-        delete[] done;
-        delete[] low;
-
-        throw std::runtime_error("loser can win");
-      }
-
-      /**
-       * No problem found
-       */
-      int n;
-      do {
-        n = res.back();
-        res.pop_back();
-      } while (v != n);
-      st.pop();
-    }
-  }
-
-  delete[] done;
-  delete[] low;
-}
-} // namespace
-
 namespace pg {
+
+inline char
+Verifier::successorMode(int v) const
+{
+    if (solution.strategy(v) != -1) return 0;
+    // without a multi-strategy, the first part ensures that v is won by its opponent
+    if (solution.has_multi() and getWinner(v) == game.owner(v)) return 1;
+    return 2;
+}
+
+inline long
+Verifier::firstPosition(int v, char mode) const
+{
+    return mode == 0 ? 0 : game.firstout(v);
+}
+
+inline int
+Verifier::nextSuccessor(int v, char mode, long& pos) const
+{
+    if (mode == 0) {
+        // a single strategy: the only successor
+        if (pos != 0) return -1;
+        pos = 1;
+        return solution.strategy(v);
+    }
+
+    // the moves of the multi-strategy (mode 1) or all moves (mode 2)
+    const int* edges = game.outedges();
+    while (edges[pos] != -1) {
+        const long e = pos++;
+        if (mode == 2 or solution.has_edge_index(e)) return edges[e];
+    }
+    return -1;
+}
+
+void
+Verifier::checkClosure(bool fullgame, bool even, bool odd)
+{
+    n_strategies = 0;
+    for (int v=0; v < game.vertexcount(); v++) {
+        // (for full solutions) check whether every vertex is won
+        if (!solution.is_solved(v)) {
+            if (fullgame) throw std::runtime_error("not every vertex is won");
+            else continue;
+        }
+
+        const int winner = getWinner(v);
+
+        if (winner == 0 and !even) continue; // whatever
+        if (winner == 1 and !odd) continue; // whatever
+
+        const bool owner_wins = winner == game.owner(v);
+        const auto check_move = [&](int to) {
+            if (getWinner(to) == winner) return;
+            const char* reason = owner_wins ? "strategy leaves dominion" : "loser can escape";
+            throw std::runtime_error(std::string(reason) + " on move from vertex " +
+                                     std::to_string(v) + " to vertex " + std::to_string(to));
+        };
+
+        if (owner_wins) {
+            int str = solution.strategy(v);
+            if (str != -1) {
+                // single strategy: check it stays in the dominion
+                if (!game.has_edge(v, str)) {
+                    throw std::runtime_error("strategy is not a valid move from vertex " +
+                                             std::to_string(v) + " to vertex " + std::to_string(str));
+                }
+                check_move(str);
+                n_strategies++; // number of checked strategies
+            } else {
+                // sentinel: -1 with winner==owner means the moves are in the
+                // multi-strategy (if one exists); a winner-owned vertex with
+                // neither a single strategy nor a multi-strategy is an error.
+                if (!solution.has_multi()) {
+                    throw std::runtime_error("winning vertex has no strategy at vertex " + std::to_string(v));
+                }
+                // check that *every* recorded edge stays in the dominion
+                const int* outbase = game.outedges();
+                int count = 0;
+                for (auto curedge = game.outs(v); *curedge != -1; curedge++) {
+                    if (!solution.has_edge_index(curedge - outbase)) continue;
+                    check_move(*curedge);
+                    count++;
+                }
+                if (count == 0) throw std::runtime_error("winning vertex has no strategy at vertex " + std::to_string(v));
+                n_strategies++; // number of checked strategies
+            }
+        } else {
+            // if loser, check whether the loser can escape
+            for (int to : game.out_edges(v)) check_move(to);
+            // and of course check that no strategy is set
+            if (solution.strategy(v) != -1) throw std::runtime_error("losing vertex has strategy");
+        }
+    }
+}
 
 void
 Verifier::verify(bool fullgame, bool even, bool odd)
 {
-  // ensure the vertices are ordered properly
-  game.ensure_sorted();
-  // ensure that the arrays are built
-  game.build_in_array(false);
+    // The result does not depend on the order of the vertices, but the searches below
+    // are faster if the vertices are sorted by priority. Verification only reads
+    // outgoing edges, so no incoming-edge array is needed.
+    const int n_vertices = game.vertexcount();
 
-  const int n_vertices = game.vertexcount();
+    checkClosure(fullgame, even, odd);
 
-  /**
-   * The first loop removes all edges from "won" vertices that are not the
-   * strategy. This turns each dominion into a single player game. Also some
-   * trivial checks are performed.
-   */
-  for (int v = 0; v < n_vertices; v++) {
-    // (for full solutions) check whether every vertex is won
-    if (!game.isSolved(v)) {
-      if (fullgame)
-        throw std::runtime_error("not every vertex is won");
-      else
-        continue;
-    }
+    /**
+     * The second part searches, for each priority <prio> of the loser's parity, the strongly
+     * connected components (SCCs) of the solution graph restricted to the vertices with a
+     * priority of at most <prio>, from the vertices with priority <prio>. The solution graph
+     * has the moves of the strategy from each vertex won by its owner and all moves from the
+     * other vertices. An SCC with a cycle and a highest priority of the loser's parity has a
+     * cycle that the loser wins.
+     *
+     * Each vertex on the stack of the search keeps its position in its successors, so that
+     * the depth-first search visits each edge once (as in Tarjan's algorithm). If the
+     * vertices are sorted by priority, then the searches at one priority follow each other,
+     * and together they visit each vertex at most once.
+     */
 
-    const bool winner = game.getWinner(v);
+    // <done> has the priority of the last search that found the SCC of a vertex. A vertex
+    // gets a number in <low> when the search visits it; the numbers increase over all
+    // searches, so a vertex is visited in the current search if its number is above <bot>.
+    // Then <low> decreases when the vertex reaches a lower number on the stack.
+    std::vector<int> done(n_vertices, -1);
+    std::vector<int64_t> low(n_vertices, 0);
 
-    if (winner == 0 and !even)
-      continue; // whatever
-    if (winner == 1 and !odd)
-      continue; // whatever
+    std::vector<int> res; // the vertices of the SCCs that are not yet complete
 
-    if (winner == game.owner(v)) {
-      // if winner, check whether the strategy stays in the dominion
-      int str = game.getStrategy(v);
-      if (str == -1) {
-        throw std::runtime_error("winning vertex has no strategy");
-      } else if (!game.has_edge(v, str)) {
-        throw std::runtime_error("strategy is not a valid move");
-      } else if (!game.isSolved(str) or game.getWinner(str) != winner) {
-        throw std::runtime_error("strategy leaves dominion");
-      }
-      n_strategies++; // number of checked strategies
-    } else {
-      // if loser, check whether the loser can escape
-      for (auto curedge = game.outs(v); *curedge != -1; curedge++) {
-        int to = *curedge;
-        if (!game.isSolved(to) or game.getWinner(to) != winner) {
-          logger << "escape edge from " << game.label_vertex(v) << " to "
-                 << game.label_vertex(to) << std::endl;
-          throw std::runtime_error("loser can escape");
+    // the search stack: a vertex, its position in its successors, whether it is the root of
+    // its SCC so far (its number in <low> did not decrease), and how to find its successors
+    struct Frame {
+        long pos;
+        int v;
+        bool root;
+        char mode;
+    };
+    std::vector<Frame> st;
+
+    int64_t pre = 0;
+
+    for (int top = n_vertices - 1; top >= 0; top--) {
+        // only if a dominion
+        if (!solution.is_solved(top)) continue;
+
+        int prio = game.priority(top);
+        int winner = getWinner(top);
+
+        // only compute SCC for a (probably) top vertex
+        if (winner == 0 and !even) continue; // don't check even dominions
+        if (winner == 1 and !odd) continue; // don't check odd dominions
+
+        // only try to find an SCC where the loser wins
+        if (winner == (prio&1)) continue;
+
+        // only run the check if not yet done at priority <prio>
+        if (done[top] == prio) continue;
+
+        // set <bot> (in tarjan search) to current pre
+        const int64_t bot = pre;
+
+        auto visit = [&](int v) {
+            low[v] = ++pre;
+            res.push_back(v);
+            const char mode = successorMode(v);
+            st.push_back({firstPosition(v, mode), v, true, mode});
+        };
+
+        // start the tarjan search at vertex <top>
+        visit(top);
+
+        while (!st.empty()) {
+            Frame& f = st.back();
+            const int v = f.v;
+
+            /**
+             * Check the next outgoing (allowed) edge.
+             * If new, then 'recurse'; if on the stack, then update low.
+             */
+            const int to = nextSuccessor(v, f.mode, f.pos);
+            if (to != -1) {
+                // skip if to higher priority
+                if (game.priority(to) > prio) continue;
+                // skip if already found scc (done[to] set to prio)
+                if (done[to] == prio) continue;
+                if (low[to] <= bot) {
+                    // not visited, add to <st>
+                    visit(to);
+                } else if (low[to] < low[v]) {
+                    // visited and on the stack, update low
+                    low[v] = low[to];
+                    f.root = false;
+                }
+                continue;
+            }
+
+            // there are no more edges; pass low to the parent
+            const bool root = st.back().root;
+            st.pop_back();
+            if (!st.empty()) {
+                Frame& parent = st.back();
+                if (low[v] < low[parent.v]) {
+                    low[parent.v] = low[v];
+                    parent.root = false;
+                }
+            }
+
+            // check if we are the root of a SCC
+            if (!root) continue;
+
+            /**
+             * We're the root!
+             * Now we need to figure out if we have cycles with p...
+             * Also, mark every vertex in the SCC as "done @ search p"
+             */
+            int max_prio = -1;
+            int scc_size = 0;
+
+            for (auto it=res.rbegin(); it!=res.rend(); it++) {
+                int n = *it;
+                if (game.priority(n) > max_prio) max_prio = game.priority(n);
+                scc_size++;
+                done[n] = prio; // mark as done at prio
+                if (n == v) break;
+            }
+
+            // a single vertex has a cycle if it is its own successor
+            bool cycles = scc_size > 1;
+            if (!cycles) {
+                const char mode = successorMode(v);
+                long pos = firstPosition(v, mode);
+                for (int next; (next = nextSuccessor(v, mode, pos)) != -1; ) {
+                    if (next == v) {
+                        cycles = true;
+                        break;
+                    }
+                }
+            }
+
+            if (cycles && (max_prio&1) == (prio&1)) {
+                /**
+                 * Found! Report.
+                 */
+                logger << "\033[1;31mscc where loser wins\033[m with priority \033[1;34m" << max_prio << "\033[m";
+                for (auto it=res.rbegin(); it!=res.rend(); it++) {
+                    int n = *it;
+                    logger << " " << game.label_vertex(n);
+                    if (n == v) break;
+                }
+                logger << std::endl;
+
+                throw std::runtime_error("loser can win");
+            }
+
+            /**
+             * Not found! Continue.
+             */
+            for (;;) {
+                int n = res.back();
+                res.pop_back();
+                if (n == v) break;
+            }
         }
-      }
-      // and of course check that no strategy is set
-      if (game.getStrategy(v) != -1)
-        throw std::runtime_error("losing vertex has strategy");
     }
-  }
-
-  tarjanSearch(game, even, odd, logger);
 }
 
-} // namespace pg
+}

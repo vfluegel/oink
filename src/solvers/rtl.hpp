@@ -40,12 +40,13 @@ protected:
     int max_prio;
     // int *inverse; // reverse lookup priority->vertex
 
-    int iterations = 0;
-    int dominions = 0;
-    int tangles = 0;
+    uint64_t iterations = 0;
+    uint64_t dominions = 0;
+    uint64_t tangles = 0;
 
     std::vector<int*> tout; // for each tangle
     std::vector<int> *tin; // for each normal vertex
+    bitset has_tin; // vertices with at least one tangle backlink
     std::vector<int*> tv; // the tangle (vertex-strategy pairs)
     std::vector<int> tpr; // priority of a tangle
 

@@ -21,39 +21,39 @@
 #include <random>
 #include <sstream>
 #include <sys/time.h>
+#include <cctype>
 #include <optional>
+#include <stdexcept>
 
-#include <boost/algorithm/string/predicate.hpp>
-#include <boost/iostreams/filtering_stream.hpp>
-#include <boost/iostreams/filter/bzip2.hpp>
-#include <boost/iostreams/filter/gzip.hpp>
-#include <boost/filesystem.hpp>
-#include <boost/random/random_device.hpp>
-#include <boost/process.hpp>
-
+#include <cstdio>
+#include <filesystem>
 
 #include "tools/cxxopts.hpp"
+#include "common/chooser.hpp"
+#include "common/external_solver.hpp"
+#include "common/solver_run.hpp"
 #include "oink/oink.hpp"
 #include "oink/solvers.hpp"
 #include "oink/solver.hpp"
 #include "verifier.hpp"
 #include "lace.h"
 #include "oink/pgparser.hpp"
+#include "oink/io.hpp"
 
 using namespace pg;
-namespace fs = boost::filesystem;
-namespace io = boost::iostreams;
-namespace bp = boost::process;
+namespace fs = std::filesystem;
 
 bool opt_inflate = false;
 bool opt_compress = false;
 bool opt_single = false;
 bool opt_loops = false;
 bool opt_wcwc = false;
+bool opt_scc = false;
 bool opt_sort = false;
-int opt_workers = 0;
+bool opt_progress = false;
+bool opt_show_log = false;
+int opt_workers = -1; // sequential unless -w is given (matches the --help default)
 int opt_trace = -1;
-std::optional<std::string> opt_solver_opts = {};
 
 static double
 wctime()
@@ -87,103 +87,64 @@ setsighandlers(void)
 
 /*------------------------------------------------------------------------*/
 
-class ExternalSolver : public Solver {
+/**
+ * Stream buffer that tees output to two underlying buffers simultaneously.
+ * Used to write solver log output to both the log stringstream and stdout
+ * when --show-log is active.
+ */
+class TeeBuf : public std::streambuf {
+    std::streambuf *buf1_, *buf2_;
 public:
-    ExternalSolver(Oink& oink, Game& game, std::string cmd) : Solver(oink, game), cmd(cmd) {}
-
-    void run() {
-        // TODO: handle partial files (where some nodes are disabled / only solving a subgame)
-
-        /*
-        // Extract the subgame if necessary
-        if (disabled.any()) {
-            // only keep the ones that are not disabled
-            bitset selected(disabled);
-            selected.flip();
-            auto g = game->extract_subgame(selected);
-        }
-        */
-
-        // Obtain temporary filenames
-        auto path1 = fs::unique_path();
-        auto path2 = fs::unique_path();
-
-        // Write parity game to temporary file
-        std::ofstream file(path1.native());
-        game.write_pgsolver(file);
-        file.close();
-
-        // Replace %I with input filename and %O with output filename
-        replaceAll(cmd, "%I", path1.native());
-        replaceAll(cmd, "%O", path2.native());
-
-        // Run the external program (no timeout)
-        bp::ipstream out;
-        bp::ipstream err;
-        bp::system("/bin/sh", "-c", cmd, bp::std_out > out, bp::std_err > err);
-
-        // Send any stdout/stderr contents to the logger
-        std::string line;
-        while (std::getline(out, line)) logger << line << std::endl;
-        while (std::getline(err, line)) logger << line << std::endl;
-
-        // Read solution from temporary file
-        std::ifstream solution(path2.native());
-        game.parse_solution(solution);
-        solution.close();
-
-        // Delete temporary files
-        fs::remove(path1);
-        fs::remove(path2);
+    TeeBuf(std::streambuf *b1, std::streambuf *b2) : buf1_(b1), buf2_(b2) {}
+protected:
+    int overflow(int c) override {
+        if (c == traits_type::eof()) return traits_type::eof();
+        if (buf1_->sputc(traits_type::to_char_type(c)) == traits_type::eof()) return traits_type::eof();
+        if (buf2_->sputc(traits_type::to_char_type(c)) == traits_type::eof()) return traits_type::eof();
+        return c;
     }
-
-private:
-    std::string cmd;
-
-    static void replaceAll(std::string& str, const std::string& from, const std::string& to) {
-        size_t start_pos = 0;
-        while((start_pos = str.find(from, start_pos)) != std::string::npos) {
-            str.replace(start_pos, from.length(), to);
-            start_pos += to.length(); // Move past the replaced substring
-        }
+    std::streamsize xsputn(const char *s, std::streamsize n) override {
+        buf1_->sputn(s, n);
+        return buf2_->sputn(s, n);
     }
 };
 
+/*------------------------------------------------------------------------*/
 
 int
-test_solver(Game &game, const std::string& solverid, double &time, std::ostream &log)
+test_solver(Game &game, const SolverRun& run, double &time, std::ostream &log)
 {
-    game.reset_solution();
+    const std::string& solverid = run.id;
     game.ensure_sorted();
 
     // solve a copy
     Game copy(game);
-    Oink solver(copy, log);
+    Oink solver(copy, log, Solvers::needsInEdges(solverid)); // in-edges are built here, outside the timing
     solver.setRenumber(); // default
     if (opt_inflate) solver.setInflate();
     if (opt_compress) solver.setCompress();
     solver.setSolveSingle(opt_single);
     solver.setRemoveLoops(opt_loops);
     solver.setRemoveWCWC(opt_wcwc);
+    solver.setBottomSCC(opt_scc);
     solver.setWorkers(opt_workers);
     solver.setSolver(solverid);
     if (opt_trace >= 0) solver.setTrace(opt_trace);
     else solver.setTrace(0);
-    if (opt_solver_opts.has_value()) solver.setSolverOptions(*opt_solver_opts);
+    if (!run.config.empty()) solver.setSolverOptions(run.config);
 
     double begin = wctime();
     try {
         solver.run();
-    } catch (pg::Error &err) {
+    } catch (const std::exception &err) {
         log << "solver error: " << err.what() << std::endl;
         return 1;
     }
     time = wctime() - begin;
 
-    game.copy_solution(copy);
-
     try {
-        Verifier v(game, log);
+        // <copy> was sorted by Oink; verify its (Oink-owned) solution
+        Verifier v(copy, solver.solution(), log);
         v.verify(true, true, true);
     } catch (std::runtime_error &err) {
         log << "verification error: " << err.what() << std::endl;
@@ -197,6 +158,11 @@ test_solver(Game &game, const std::string& solverid, double &time, std::ostream 
 int
 main(int argc, char **argv)
 {
+    // Deliver progress output immediately. When stdout is a pipe (e.g. captured by
+    // CTest) it is block-buffered by default, so a run killed by a timeout would
+    // lose all per-game progress and hide which game/solver was stuck.
+    setvbuf(stdout, nullptr, _IONBF, 0);
+
     cxxopts::Options opts(argv[0], "Test parity game solvers");
     opts.custom_help("[OPTIONS...] [FILES...]");
     opts.add_options()
@@ -209,6 +175,7 @@ main(int argc, char **argv)
         ("loops", "Enable preprocessor \"loops\" (remove/solve self-loops)")
         ("wcwc", "Enable preprocessor \"wcwc\" (solve winner-controlled winning cycles)")
         ("sort", "Sort the list of files for solving (if given a list of files)")
+        ("scc", "Solve one bottom SCC at a time")
         ;
     opts.add_options("Random games")
         ("count", "Number of random games", cxxopts::value<int>()->default_value("100"))
@@ -220,20 +187,31 @@ main(int argc, char **argv)
         ;
     opts.add_options("Solvers")
         ("all", "Run all solvers")
+        ("i,interactive", "Choose the solvers (and their configurations) in an interactive screen, then test them")
         ;
+    // every solver option takes an optional configuration: --tlpar=parmin=1,chunk=4
     for (const auto& id : Solvers::getSolverIDs()) {
-        opts.add_options("Solvers")(id, Solvers::desc(id));
+        opts.add_options("Solvers")(id, Solvers::desc(id), cxxopts::value<std::string>()->implicit_value(""));
     }
-    opts.add_options("Solvers")("e,external", "External solver, e.g., 'python solver.py %I %O'", cxxopts::value<std::vector<std::string>>());
+    opts.add_options("Solvers")("e,external", "External solver as name:command, e.g., 'mysolv:python solver.py %I %O'", cxxopts::value<std::vector<std::string>>());
     opts.add_options("Solving")
-        ("t,trace", "Write trace with given level (0-3) to stdout", cxxopts::value<int>())
-        ("c,configure", "Additional configuration options for the solver", cxxopts::value<std::string>())
+        ("t,trace", "Set trace level (0-3) for solver logging (saved to .pg.log on failure; see --show-log)", cxxopts::value<int>())
+        ("c,configure", "Configuration options for the solver (with one solver; otherwise use --<solver>=<options>, which may also be given several times with different options)", cxxopts::value<std::string>())
         ("w,workers", "Number of workers for parallel algorithms, or -1 for sequential, 0 for autodetect", cxxopts::value<int>()->default_value("-1"))
+        ("force-parallel", "Deprecated (has no effect)")
+        ("show-log", "Also write solver log output to stdout (use with -t to see trace live)")
+        ("progress", "Compact progress output for random games: overwrite each game line, only keep failures")
         ;
     opts.allow_unrecognised_options();
 
     /* Parse command line */
-    auto options = opts.parse(argc, argv);
+    cxxopts::ParseResult options;
+    try {
+        options = opts.parse(argc, argv);
+    } catch (const cxxopts::exceptions::exception& e) {
+        std::cerr << e.what() << std::endl;
+        return 1;
+    }
     auto unmatched = options.unmatched();
 
     if (options.count("help")) {
@@ -264,29 +242,61 @@ main(int argc, char **argv)
     opt_single = options.count("single") != 0;
     opt_loops = options.count("loops") != 0;
     opt_wcwc = options.count("wcwc") != 0;
+    opt_scc = options.count("scc") != 0;
     opt_sort = options.count("sort") != 0;
     if (options.count("workers")) opt_workers = options["workers"].as<int>();
     if (options.count("trace")) opt_trace = options["trace"].as<int>();
+    opt_show_log = options.count("show-log") != 0;
+    opt_progress = options.count("progress") != 0;
 
-    std::cout << "Selected solvers:";
+    std::vector<SolverRun> solvers;
+    auto add_run = [&](const std::string& id, const std::string& config) {
+        const SolverRun run(id, config);
+        for (const auto& r : solvers) if (r.name == run.name) return; // given twice
+        solvers.push_back(run);
+    };
 
-    std::vector<std::string> solvers;
-
-    for (const auto& id : Solvers::getSolverIDs()) {
-        if (options.count("all") or options.count(id)) {
-            solvers.push_back(id);
-            std::cout << " " << id;
-        }
+    // the solvers in the order given (with --all, all solvers first)
+    const auto solver_ids = Solvers::getSolverIDs();
+    if (options.count("all")) {
+        for (const auto& id : solver_ids) add_run(id, "");
+    }
+    for (const auto& arg : options.arguments()) {
+        if (solver_ids.count(arg.key())) add_run(arg.key(), arg.value());
     }
     if (options.count("external")) {
         for (auto& e : options["external"].as<std::vector<std::string>>()) {
-            Solvers::add(e, "external tool", 0, [&](Oink& oink, Game& game) {
-                return std::make_unique<ExternalSolver>(oink, game, e);
-            });
-            solvers.push_back(e);
-            std::cout << " '" << e << "'";
+            add_run(register_external_solver(e), "");
         }
     }
+    if (options.count("configure") && !solvers.empty()) {
+        if (solvers.size() > 1) {
+            std::cout << "Solver configuration options (--configure, -c) cannot be used with multiple solvers at the same time; use --<solver>=<options>" << std::endl;
+            return 0;
+        }
+        if (!solvers[0].config.empty()) {
+            std::cout << "Solver configuration given both with --" << solvers[0].id << "= and with --configure" << std::endl;
+            return 0;
+        }
+        solvers[0] = SolverRun(solvers[0].id, options["configure"].as<std::string>());
+    }
+
+    if (options.count("interactive")) {
+        // start from the solvers given on the command line
+        ui::Chooser chooser(solvers, ui::ChooserConfig{"TEST SOLVERS", {}, false});
+        volatile std::sig_atomic_t cancelled = 0;
+        try {
+            if (!ui::choose(chooser, &cancelled)) return cancelled ? 130 : 0;
+        } catch (const std::exception& err) {
+            std::cerr << "test_solvers: " << err.what() << std::endl;
+            return 3;
+        }
+        solvers = chooser.selected();
+    }
+
+    std::cout << "Selected solvers:";
+    for (const auto& run : solvers) std::cout << " " << run.name;
+
     if (solvers.size() == 0) {
         std::cout << " (none)" << std::endl << std::endl;
         std::cout << "Use --help for program options." << std::endl << std::endl;
@@ -299,28 +309,52 @@ main(int argc, char **argv)
         std::cout << std::endl;
     }
 
-    if (options.count("configure")) {
-        if (solvers.size() > 1) {
-            std::cout << std::endl << "Solver configuration options (--configure, -c) cannot be used with multiple solvers at the same time" << std::endl;
-            return 0;
-        }
-        opt_solver_opts = { options["configure"].as<std::string>() };
-    }
-
     setsighandlers();
 
-    if (opt_workers >= 0) lace_start(opt_workers, 10000000UL, 0);
+    // Set up tee stream: when --show-log is active, solver log output goes to both
+    // the log stringstream (for .pg.log files) and stdout.
+    std::stringstream log;
+    std::unique_ptr<TeeBuf>    tee_buf;
+    std::unique_ptr<std::ostream> tee_out;
+    if (opt_show_log) {
+        tee_buf = std::make_unique<TeeBuf>(log.rdbuf(), std::cout.rdbuf());
+        tee_out = std::make_unique<std::ostream>(tee_buf.get());
+    }
+    // Returns the appropriate log stream for a solver run.
+    auto solver_log_stream = [&]() -> std::ostream& {
+        return opt_show_log ? *tee_out : static_cast<std::ostream&>(log);
+    };
+
+    // Each Lace worker gets a task deque of at least 10M tasks, and a task for every vertex of
+    // the largest game so far, as Oink::run gives it (ZLK's parallel attractor can have that
+    // many spawned at once). Lace reserves the deques lazily, so this costs no memory up front.
+    size_t lace_deque = 0;
+    auto fit_lace = [&](size_t vertices) {
+        if (opt_workers < 0 or std::max<size_t>(10000000UL, vertices + 1000) <= lace_deque) return;
+        if (lace_deque != 0) lace_stop();
+        lace_deque = std::max<size_t>(10000000UL, vertices + 1000);
+        lace_start(opt_workers, lace_deque, 0);
+    };
+
+    if (opt_workers >= 0) {
+        fit_lace(0);
+        std::cout << "Workers: " << lace_worker_count() << " (Lace"
+                  << (opt_workers == 0 ? ", autodetected" : "") << ")" << std::endl;
+    } else {
+        std::cout << "Workers: sequential" << std::endl;
+    }
 
     int final_res = 0;
-    std::stringstream log;
     double time;
     long total=0;
+    double total_load_time=0.0;   // time spent opening/decompressing input files
+    double total_parse_time=0.0;  // time spent parsing input files
 
     std::map<std::string, double> times;
     std::map<std::string, int> sgood;
-    for (auto& id : solvers) {
-        times[id] = 0.0;
-        sgood[id] = 0;
+    for (auto& run : solvers) {
+        times[run.name] = 0.0;
+        sgood[run.name] = 0;
     }
 
     if (unmatched.size() > 0) {
@@ -347,19 +381,23 @@ main(int argc, char **argv)
         for (auto &cp : files) {
             std::string filename = cp.filename().string();
             std::cout << filename << ": " << std::flush;
-            io::filtering_istream in;
-            if (boost::algorithm::ends_with(filename, ".bz2")) in.push(io::bzip2_decompressor());
-            if (boost::algorithm::ends_with(filename, ".gz")) in.push(io::gzip_decompressor());
-            std::ifstream inp(cp.c_str(), std::ios_base::binary);
-            in.push(inp);
             try {
-                Game game = PGParser::parse_pgsolver_renumber(in, opt_loops);
-                inp.close();
+                double t_open = wctime();
+                auto in = open_input(cp.string());
+                double t_loaded = wctime();
+                Game game = PGParser::parse_pgsolver_renumber(*in, opt_loops);
+                double t_parsed = wctime();
+                total_load_time += t_loaded - t_open;
+                total_parse_time += t_parsed - t_loaded;
                 total++;
-                for (const auto& id : solvers) {
+                std::cout << "\033[38;5;8m[load " << std::fixed << std::setprecision(3)
+                          << (t_loaded - t_open) << "s parse " << (t_parsed - t_loaded) << "s]\033[m ";
+                fit_lace((size_t)game.vertexcount());
+                for (const auto& run : solvers) {
+                    const std::string& id = run.name;
                     std::cout << std::flush;
                     log.str("");
-                    int res = test_solver(game, id, time, opt_trace == -1 ? log : std::cout);
+                    int res = test_solver(game, run, time, solver_log_stream());
                     if (res == 0) {
                         sgood[id]++;
                         std::cout << "\033[38;5;82m" << id << "\033[m";
@@ -389,14 +427,15 @@ main(int argc, char **argv)
         if (options.count("seed")) {
             seriesseed = options["seed"].as<unsigned int>();
         } else {
-            boost::random::random_device rd;
+            std::random_device rd;
             seriesseed = rd();
         }
 
         std::cout << "Creating " << n << " random games: --size=" << size << " --maxp=" << maxP << " --maxe=" << maxE << " --seed=" << seriesseed << std::endl;
 
-        boost::random::mt19937 generator(seriesseed);
+        std::mt19937 generator(seriesseed);
         Game g;
+        fit_lace((size_t)size);
 
         for (unsigned int i=0; i<n && !quit; i++) {
             unsigned int seed;
@@ -405,44 +444,92 @@ main(int argc, char **argv)
             g.set_random_seed(seed);
             g.init_random_game(size, maxP, maxE-size);
 
-            std::cout << "game " << i << " (gameseed=" << seed << " size=" << g.vertexcount() << "," << g.edgecount() << "): ";
-            std::cout << std::endl << std::flush;
+            if (opt_progress) {
+                // Overwrite progress indicator in-place; will be replaced next iteration
+                // or flushed by a failure line.
+                std::cout << "\rgame " << (i+1) << "/" << n << "  " << std::flush;
+            } else {
+                std::cout << "game " << i << " (gameseed=" << seed << " size=" << g.vertexcount() << "," << g.edgecount() << "): ";
+                std::cout << std::endl << std::flush;
+            }
+
             total++;
-            for (const auto& id : solvers) {
-                std::cout << std::flush;
+
+            // In progress mode we buffer per-game solver output so we can decide
+            // whether to keep the line (failure) or silently overwrite it (pass).
+            std::ostringstream progress_line;
+            bool any_fail = false;
+
+            for (const auto& run : solvers) {
+                const std::string& id = run.name;
                 log.str("");
-                int res = test_solver(g, id, time, opt_trace == -1 ? log : std::cout);
+                int res = test_solver(g, run, time, solver_log_stream());
+
+                // Helper: format one solver result into the given stream
+                auto emit = [&](std::ostream& out) {
+                    if (res == 0) {
+                        out << "\033[38;5;82m" << id << "\033[m";
+                    } else {
+                        out << "\033[38;5;196m" << id << "\033[m";
+                    }
+                    out << " \033[38;5;8m(" << std::fixed << std::setprecision(0) << (1000.0*time) << ")\033[m ";
+                };
+
                 if (res == 0) {
                     sgood[id]++;
-                    std::cout << "\033[38;5;82m" << id << "\033[m";
                 } else {
+                    any_fail = true;
                     final_res = res;
-                    std::cout << "\033[38;5;196m" << id << "\033[m";
 
+                    std::string fid = id; // the name, without characters that are awkward in file names
+                    for (auto& c : fid) if (!std::isalnum((unsigned char)c) and c != '-' and c != '_') c = '_';
                     std::ostringstream fn;
-                    fn << "bad_" << id << "_" << i << ".pg";
+                    fn << "bad_" << fid << "_" << i << ".pg";
                     std::ofstream fout(fn.str());
                     g.write_pgsolver(fout);
                     fout.close();
 
                     fn.str("");
-                    fn << "bad_" << id << "_" << i << ".pg.log";
+                    fn << "bad_" << fid << "_" << i << ".pg.log";
                     std::ofstream flog(fn.str());
                     flog << log.str();
                     flog.close();
                 }
-                std::cout << " \033[38;5;8m(" << std::fixed << std::setprecision(0) << (1000.0*time) << ")\033[m ";
+
+                if (opt_progress) {
+                    emit(progress_line);
+                } else {
+                    std::cout << std::flush;
+                    emit(std::cout);
+                }
                 times[id] += time;
             }
-            std::cout << std::endl;
+
+            if (opt_progress) {
+                if (any_fail) {
+                    // Failure: move to a fresh line and print the full game info
+                    std::cout << "\ngame " << i << " (gameseed=" << seed
+                              << " size=" << g.vertexcount() << "," << g.edgecount() << "): "
+                              << progress_line.str() << "\n";
+                }
+                // On success: leave the \r progress indicator; next iteration will overwrite it
+            } else {
+                std::cout << std::endl;
+            }
         }
+
+        // Ensure the cursor is on a fresh line after the progress indicator
+        if (opt_progress) std::cout << "\n";
     }
 
     if (opt_workers >= 0) lace_stop();
 
     std::cout << "\033[38;5;226msummary\033[m: " << total << " games" << std::endl;
+    std::cout << "\033[38;5;226mloading\033[m: " << std::fixed << std::setprecision(3)
+              << total_load_time << "s reading, " << total_parse_time << "s parsing" << std::endl;
     std::cout << "\033[38;5;226msolvers\033[m:";
-    for (const auto& id : solvers) {
+    for (const auto& run : solvers) {
+        const std::string& id = run.name;
         if (sgood[id] == total) std::cout << " \033[38;5;82m";
         else std::cout << " \033[38;5;196m";
         std::cout << id << "\033[m";
@@ -450,7 +537,8 @@ main(int argc, char **argv)
     }
     std::cout << std::endl;
     std::cout << "\033[38;5;226mtimes\033[m:  ";
-    for (const auto& id : solvers) {
+    for (const auto& run : solvers) {
+        const std::string& id = run.name;
         std::cout << " \033[38;5;226m" << id << "\033[m";
         std::cout << " (" << std::fixed << std::setprecision(0) << (1000.0*times[id]) << " ms)\033[m";
     }

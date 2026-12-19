@@ -18,6 +18,7 @@
 #define PSI_HPP
 
 #include <queue>
+#include <vector>
 
 #include "oink/solver.hpp"
 #include "lace.h"
@@ -31,9 +32,10 @@ public:
     virtual ~PSISolver();
 
     virtual void run();
+    virtual bool parseOptions(std::string& opts);
     void setWorkers(int count) { workers = count; }
 
-    int minor = 0, major = 0;
+    uint64_t minor = 0, major = 0;
 
     // variables are public to avoid warnings due to C/C++ issues
     int workers = 0; // number of workers for Lace
@@ -46,7 +48,7 @@ public:
     int mark_solved_seq(void);
     int switch_strategy_seq(int pl);
 
-    void compute_val(lace_worker*, int v);
+    void compute_val(int v, std::vector<int>& next);
     void compute_all_val(lace_worker*);
     int switch_strategy(lace_worker*, int pl, int begin, int count);
     void run_par(lace_worker*);

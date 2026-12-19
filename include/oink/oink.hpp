@@ -35,8 +35,11 @@ class Oink
 public:
     /**
      * Construct a solver for the given game, sending log output to <out>.
+     * The game's in-edge array is built here, unless <build_in_edges> is false: then it is
+     * built only when needed. Pass false if the solver never uses in-edges, see
+     * Solvers::needsInEdges.
      */
-    Oink(Game &game, std::ostream &out=std::cout);
+    Oink(Game &game, std::ostream &out=std::cout, bool build_in_edges=true);
 
     virtual ~Oink();
 
@@ -49,6 +52,10 @@ public:
      * Instruct Oink to use the given solver.
      */
     void setSolver(std::string solver);
+
+    /** Solver used by run(), including any fallback for a run without workers. */
+    std::optional<std::string> effectiveSolver() const { return algorithm_executed_ ? solver : std::nullopt; }
+    const std::string& effectiveSolverOptions() const { return options; }
 
     /**
      * Instruct Oink to inflate as a preprocessing step.
@@ -86,10 +93,20 @@ public:
     void setBottomSCC(bool val) { bottomSCC = val; }
 
     /**
-     * Set the number of workers for parallel solvers (psi and zielonka).
+     * Set the number of Lace workers for parallel solvers.
      * -1 for sequential code, 0 for autodetect.
      */
     void setWorkers(int count) { workers = count; }
+
+    /**
+     * Deprecated. Parallel solvers always use their parallel code when workers are enabled.
+     */
+    void setForceParallel(bool) {}
+
+    /**
+     * Whether run() selected parallel solving. This requires a parallel solver and workers >= 0.
+     */
+    bool parallel() const { return parallel_; }
 
     /**
      * Set verbosity level (0 = normal, 1 = trace, 2 = debug)
@@ -112,6 +129,28 @@ public:
      * After marking nodes as solved using solve(), flush attracts to the solved dominion.
      */
     void flush(void);
+
+    /**
+     * The solution being built (solved/winner/strategy). Owned by Oink; the game
+     * it solves is pure input. Read it after run() to obtain the result.
+     * A partial solution installed here before run() must be closed under the
+     * strategy moves of the winners and all moves of the losers.
+     */
+    [[nodiscard]] Solution& solution() noexcept { return solution_; }
+    [[nodiscard]] const Solution& solution() const noexcept { return solution_; }
+
+    /**
+     * Read the winning strategy moves of vertex <v> (single move, the multi-
+     * strategy set, or nothing). Convenience over the free function
+     * strategy_targets(game, solution, v, out) for callers holding the solver.
+     */
+    void strategyTargets(int v, std::vector<int>& out) const { strategy_targets(*game, solution_, v, out); }
+    [[nodiscard]] std::vector<int> strategyTargets(int v) const
+    {
+        std::vector<int> r;
+        strategy_targets(*game, solution_, v, r);
+        return r;
+    }
 
 protected:
     /**
@@ -157,10 +196,13 @@ protected:
     void solveLoop(void);
     friend void _solve_loop(Oink*); // access point from a Lace worker
 
-    Game *game;              // game being solved
+    Game *game;              // game being solved (pure input)
+    Solution solution_;      // the solution being built (Oink owns it)
     std::ostream &logger;    // logger for trace/debug messages
     std::optional<std::string> solver; // which solver to use
     int workers = -1;        // number of workers, 0 = autodetect, -1 = use non parallel
+    bool algorithm_executed_ = false;
+    bool parallel_ = false;  // whether the solver runs in parallel (decided by run())
     int trace = 0;           // verbosity (0 for normal, 1 for trace, 2 for debug)
     bool inflate = false;    // inflate the game before solving
     bool compress = false;   // compress the game before solving

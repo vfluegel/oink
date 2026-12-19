@@ -16,11 +16,14 @@
 
 #include <algorithm>
 #include <cassert>
-#include <cstring> // memset
 #include <iostream>
+#include <stdexcept>
 #include <ctime>
 
 #include "oink/game.hpp"
+#include "oink/subgame_view.hpp"
+#include "game_limits.hpp"
+#include "successor_check.hpp"
 
 #define USE_MMAP 1
 
@@ -28,24 +31,14 @@ using namespace std;
 
 namespace pg {
 
-Game::Game() : _owner(0), solved(0), winner(0)
+Game::Game() : _owner(0)
 {
     n_vertices = 0;
     n_edges = 0;
-    _priority = NULL;
-    _label = NULL;
-    _outvec = NULL;
-    _outedges = NULL;
-    _firstouts = NULL;
-    _outcount = NULL;
-    _inedges = NULL;
-    _firstins = NULL;
-    _incount = NULL;
     is_ordered = true;
     v_allocated = 0;
     e_allocated = 0;
     e_size = 0;
-    strategy = NULL;
     set_random_seed(static_cast<unsigned int>(std::time(0)));
 }
 
@@ -55,27 +48,34 @@ Game::Game(size_t nv, size_t ne, std::vector<int>& priorities, bitset& owners, s
     n_edges = ne;
 
     // copy priorities
-    std::move(priorities.begin(), priorities.end(), _priority);
+    std::move(priorities.begin(), priorities.end(), _priority.begin());
 
     // copy owners
     _owner = owners;
 
     // copy edges
     int e = 0;
+    std::vector<int> stamps;
     for (auto v=0; v<n_vertices; v++) {
-        const auto f = e;
-        _firstouts[v] = e;
-        for (auto & to : edges[v]) {
+        const auto first = e;
+        _firstouts[v] = first;
+        for (const int to : edges[v]) {
+            if (to < 0 or to >= n_vertices) {
+                throw std::runtime_error("invalid successor " + std::to_string(to) + " for vertex " + std::to_string(v));
+            }
             _outedges[e++] = to;
         }
-        _outcount[v] = e-f;
+        const int count = e - first;
+        const int repeated = detail::repeated_successor(outs(v), count, v, nv, stamps);
+        if (repeated != -1) throw std::runtime_error(detail::repeated_edge_message(v, repeated));
+        _outcount[v] = count;
         _outedges[e++] = -1;
     }
     e_size = e;
 
     // copy labels
     for (auto v=0; v<n_vertices; v++) {
-        if (labels[v] != nullptr) _label[v] = new std::string(*labels[v]);
+        if (labels[v] != nullptr) _label[v] = *labels[v];
     }
 
     // check if ordered
@@ -90,29 +90,10 @@ Game::Game(size_t nv, size_t ne, std::vector<int>& priorities, bitset& owners, s
 
 Game::~Game()
 {
-    for (int i=0; i<n_vertices; i++) {
-        if (_label[i]) delete _label[i];
-    }
-
-    free(_priority);
-    free(_label);
-    free(strategy);
-    free(_firstouts);
-    free(_outcount);
-    free(_outedges);
-
-    if (_outvec != NULL) {
-        delete[] _outvec;
-    }
-
-    if (_inedges != NULL) {
-        delete[] _inedges;
-        delete[] _firstins;
-        delete[] _incount;
-    }
+    // all storage is RAII-managed (std::vector / bitset / Solution)
 }
 
-Game::Game(int vcount, int ecount) : _owner(vcount), solved(vcount), winner(vcount)
+Game::Game(int vcount, int ecount) : _owner(vcount)
 {
     assert(vcount > 0);
     if (ecount == -1) ecount = size_t(4) * vcount; // reasonable default outdegree
@@ -124,31 +105,17 @@ Game::Game(int vcount, int ecount) : _owner(vcount), solved(vcount), winner(vcou
     e_allocated = vcount+ecount+1;  // extra space for -1
     e_size = 0;
 
-    _priority = (int*)malloc(sizeof(int[v_allocated]));
-    _label = (string**)calloc(v_allocated, sizeof(string*));
-    strategy = (int*)malloc(sizeof(int[v_allocated]));
-    _firstouts = (int*)malloc(sizeof(int[v_allocated]));
-    _outcount = (int*)malloc(sizeof(int[v_allocated]));
-    _outedges = (int*)malloc(sizeof(int[e_allocated]));
-    if (_priority == (int*)0) abort();
-    if (_label == (string**)0) abort();
-    if (strategy == (int*)0) abort();
-    if (_firstouts == (int*)0) abort();
-    if (_outcount == (int*)0) abort();
-    if (_outedges == (int*)0) abort();
+    // vertex arrays sized to capacity, value-initialized to 0
+    _priority.resize(v_allocated);
+    _label.resize(v_allocated);
+    _firstouts.resize(v_allocated);
+    _outcount.resize(v_allocated);
+    _outedges.resize(e_allocated);
 
-    _outvec = NULL;
-    _inedges = NULL;
-    _firstins = NULL;
-    _incount = NULL;
     is_ordered = true;
 
-    std::fill(_firstouts, _firstouts+vcount, '\x00');
-    std::fill(_outcount, _outcount+vcount, '\x00');
     _outedges[0] = -1;
     e_size++;
-
-    std::fill(strategy, strategy+vcount, '\xff');
 
     set_random_seed(static_cast<unsigned int>(std::time(0)));
 }
@@ -162,34 +129,30 @@ Game::Game(const Game& other) : Game(other.n_vertices, other.e_size)
 {
     n_edges = other.n_edges;
 
-    memcpy(_priority, other._priority, sizeof(int[n_vertices]));
+    std::copy_n(other._priority.data(), n_vertices, _priority.data());
     _owner = other._owner;
     for (int i=0; i<n_vertices; i++) {
-        if (other._label[i]) _label[i] = new std::string(*other._label[i]);
+        _label[i] = other._label[i];
     }
 
     // clone the edge out ARRAY
     e_size = other.e_size;
-    memcpy(_outedges, other._outedges, sizeof(int[e_size]));
-    memcpy(_firstouts, other._firstouts, sizeof(int[n_vertices]));
-    memcpy(_outcount, other._outcount, sizeof(int[n_vertices]));
+    std::copy_n(other._outedges.data(), e_size, _outedges.data());
+    std::copy_n(other._firstouts.data(), n_vertices, _firstouts.data());
+    std::copy_n(other._outcount.data(), n_vertices, _outcount.data());
 
     // copy inedges
-    if (other._inedges != NULL) {
+    if (!other._inedges.empty()) {
          size_t len = n_vertices + n_edges;
-         _inedges = new int[len];
-         _firstins = new int[n_vertices];
-         _incount = new int[n_vertices];
-         memcpy(_inedges, other._inedges, sizeof(int[len]));
-         memcpy(_firstins, other._firstins, sizeof(int[n_vertices]));
-         memcpy(_incount, other._incount, sizeof(int[n_vertices]));
+         _inedges.resize(len);
+         _firstins.resize(n_vertices);
+         _incount.resize(n_vertices);
+         std::copy_n(other._inedges.data(), len, _inedges.data());
+         std::copy_n(other._firstins.data(), n_vertices, _firstins.data());
+         std::copy_n(other._incount.data(), n_vertices, _incount.data());
     }
 
     is_ordered = other.is_ordered;
-
-    solved = other.solved;
-    winner = other.winner;
-    memcpy(strategy, other.strategy, sizeof(int[n_vertices]));
 
     set_random_seed(static_cast<unsigned int>(std::time(0)));
 }
@@ -223,8 +186,11 @@ Game::init_random_game(int n, long maxP, long maxE)
     vec_init();
 
     for (int i=0; i<n; i++) {
-        // initialize vertex i with random priority and random owner
-        init_vertex(i, rng(0, maxP), rng(0, 1));
+        // initialize vertex i with random priority and random owner; draw the owner first
+        // (separately, as the order of function arguments is unspecified)
+        const int owner = rng(0, 1);
+        const int priority = rng(0, maxP);
+        init_vertex(i, priority, owner);
         // add 1 random edge (including self-loops)
         vec_add_edge(i, rng(0, n-1));
     }
@@ -262,9 +228,7 @@ Game::init_vertex(int v, int priority, int owner, std::string label)
     while (v >= n_vertices) v_sizeup();
     set_priority(v, priority);
     set_owner(v, owner);
-    this->_label[v] = 0; // just ensure that it's properly zeroed before use
     set_label(v, label);
-    this->strategy[v] = -1; // initialize strategy
 }
 
 void
@@ -286,9 +250,7 @@ Game::set_owner(int node, int owner)
 void
 Game::set_label(int node, std::string label)
 {
-    if (this->_label[node]) delete this->_label[node];
-    if (label != "") this->_label[node] = new std::string(label);
-    else this->_label[node] = 0;
+    _label[node] = std::move(label);
 }
 
 
@@ -299,8 +261,7 @@ Game::set_label(int node, std::string label)
 void
 Game::vec_init(void)
 {
-    if (_outvec != NULL) delete[] _outvec;
-    _outvec = new std::vector<int>[n_vertices];
+    _outvec.assign(n_vertices, {});
 
     // copy current edges to vectors
     for (int v=0; v<n_vertices; v++) {
@@ -317,11 +278,14 @@ Game::vec_finish(void)
     n_edges = 0;
     for (int v=0; v<n_vertices; v++) {
         e_start(v);
-        for (int to : _outvec[v]) e_add(v, to);
+        for (int to : _outvec[v]) e_add_unchecked(v, to);
         e_finish();
     }
-    delete[] _outvec;
-    _outvec = NULL;
+    _outvec.clear();
+    _outvec.shrink_to_fit();
+#ifndef NDEBUG
+    assert_unique_edges();
+#endif
 }
 
 bool
@@ -360,62 +324,18 @@ Game::vec_has_edge(int from, int to)
 }
 
 bool
-Game::has_edge(int from, int to)
+Game::has_edge(int from, int to) const
 {
     return find_edge(from, to) != -1;
 }
 
 int
-Game::find_edge(int from, int to)
+Game::find_edge(int from, int to) const
 {
     for (int idx = _firstouts[from]; _outedges[idx] != -1; idx++) {
         if (_outedges[idx] == to) return idx;
     }
     return -1;
-}
-
-void
-Game::parse_solution(std::istream &in)
-{
-    string line;
-    while (getline(in, line)) {
-        stringstream ss(line);
-        string token;
-
-        // ignore empty line
-        if (!(ss >> token)) continue;
-
-        // ignore line with "paritysol"
-        if (token == "paritysol") continue;
-
-        // get node
-        int ident = stoi(token);
-        if (ident < 0 || ident >= n_vertices) {
-            throw std::runtime_error("node index out of bounds");
-        }
-
-        if (solved[ident]) throw std::runtime_error("node already solved");
-
-        // parse winner
-        int w;
-        if (!(ss >> w)) throw std::runtime_error("missing winner");
-        if (w!= 0 && w!= 1) throw std::runtime_error("invalid winner");
-
-        // set winner
-        solved[ident] = true;
-        winner[ident] = w;
-
-        // parse strategy
-        if (w == _owner[ident]) {
-            int str;
-            if (!(ss >> str)) throw std::runtime_error("missing strategy for winning node");
-            // if (!has_edge(ident, str)) throw std::runtime_error("strategy not successor of node");
-            // actually this is already checked by the verifier
-            strategy[ident] = str;
-        } else {
-            strategy[ident] = -1;
-        }
-    }
 }
 
 void
@@ -433,7 +353,7 @@ Game::write_pgsolver(std::ostream &os)
             else os << ",";
             os << *curedge;
         }
-        if (_label[i] != 0 and !_label[i]->empty()) os << " \"" << *_label[i] << "\"";
+        if (!_label[i].empty()) os << " \"" << _label[i] << "\"";
         os << ";" << std::endl;
     }
 }
@@ -444,32 +364,15 @@ Game::write_dot(std::ostream &out)
     out << "digraph G {" << std::endl;
     for (int i=0; i<n_vertices; i++) {
         out << i << " [ shape=\"" << (owner(i) ? "box" : "pentagon")
-            << "\", label=\"" << *rawlabel(i) << " (" 
-            << priority(i) << ")\"];" << std::endl;
+            << "\", label=\"";
+        if (const auto* label = rawlabel(i)) out << *label << " (" << priority(i) << ")";
+        else out << priority(i);
+        out << "\"];" << std::endl;
         for (auto curedge = outs(i); *curedge != -1; curedge++) {
             out << i << " -> " << (*curedge) << ";" << std::endl;
         }
     }
     out << "}" << std::endl;
-}
-
-/**
- * Write a (partial) solution to the stream <out>.
- */
-void
-Game::write_sol(std::ostream &out)
-{
-    // print banner
-    out << "paritysol " << solved.count() << ";" << std::endl;
-
-    // print solution
-    for (int i=0; i<n_vertices; i++) {
-        if (solved[i]) {
-            out << i << " " << (winner[i] ? "1" : "0");
-            if (winner[i] == _owner[i] and strategy[i] != -1) out << " " << strategy[i];
-            out << ";" << std::endl;
-        }
-    }
 }
 
 /**
@@ -492,8 +395,12 @@ Game::sort(int *mapping)
         // initialize mapping
         for (int i=0; i<n_vertices; i++) mapping[i] = i;
 
-        // sort the mapping
-        std::sort(mapping, mapping+n_vertices, [&](const int &a, const int &b) { return (unsigned int)priority(a)<(unsigned int)priority(b); });
+        // sort the mapping by priority; vertices with the same priority keep their order, so
+        // every platform sees the same game (std::sort alone leaves their order unspecified)
+        std::sort(mapping, mapping+n_vertices, [&](const int &a, const int &b) {
+            const unsigned int pa = priority(a), pb = priority(b);
+            return pa < pb || (pa == pb && a < b);
+        });
 
         // now mapping stores the reorder, all we need to do now is reorder in-place
         int *inverse = new int[n_vertices];
@@ -534,15 +441,13 @@ Game::permute(int *mapping)
 void
 Game::unsafe_permute(int *mapping)
 {
-    // first update vectors and arrays and the strategies
-    for (int i=0; i<n_vertices; i++) {
-        if (strategy[i] != -1) strategy[i] = mapping[strategy[i]];
-    }
-    unsigned long len = n_vertices + n_edges;
-    for (unsigned long i=0; i<len; i++) {
+    // first update the edge arrays (the solution, if any, is held separately by
+    // Oink and is only built after the game is sorted, so it needs no remapping)
+    for (size_t i=0; i<e_size; i++) {
         if (_outedges[i] != -1) _outedges[i] = mapping[_outedges[i]];
     }
-    if (_inedges != NULL) {
+    if (!_inedges.empty()) {
+        const size_t len = n_vertices + n_edges;
         for (unsigned long i=0; i<len; i++) {
             if (_inedges[i] != -1) _inedges[i] = mapping[_inedges[i]];
         }
@@ -562,16 +467,15 @@ Game::unsafe_permute(int *mapping)
             std::swap(_firstouts[i], _firstouts[k]);
             std::swap(_outcount[i], _outcount[k]);
             // swap in array
-            if (_inedges != NULL) {
+            if (!_inedges.empty()) {
                 std::swap(_firstins[i], _firstins[k]);
                 std::swap(_incount[i], _incount[k]);
             }
-            // swap solution
-            { bool b = solved[k]; solved[k] = solved[i]; solved[i] = b; }
-            { bool b = winner[k]; winner[k] = winner[i]; winner[i] = b; }
-            std::swap(strategy[i], strategy[k]);
         }
     }
+#ifndef NDEBUG
+    assert_unique_edges();
+#endif
 }
 
 int
@@ -696,26 +600,26 @@ Game::extract_subgame(const bitset& mask, std::vector<int>& subgame_to_game)
     // check if there are any dead ends (not allowed)
     // also count the number of edges in the subgame
 
-    int nv = mask.count();
+    SubgameView view(*this, mask);
+    int nv = view.size();
     int ne = 0;
-    for (int v=0; v<n_vertices; v++) {
-        if (mask[v]) {
-            bool bad = true;
+    for (auto vertex=mask.find_first(); vertex!=bitset::npos; vertex=mask.find_next(vertex)) {
+        const int v = int(vertex);
+        bool bad = true;
+        for (auto curedge = outs(v); *curedge != -1; curedge++) {
+            if (view.contains(*curedge)) {
+                bad = false;
+                ne++;
+            }
+        }
+        if (bad) {
+            std::cerr << "no successor for vertex " << label_vertex(v) << " in extract_subgame!" << std::endl;
+            std::cerr << "successors not in subgame:";
             for (auto curedge = outs(v); *curedge != -1; curedge++) {
-                if (mask[*curedge]) {
-                    bad = false;
-                    ne++;
-                }
+                std::cerr << " " << label_vertex(*curedge);
             }
-            if (bad) {
-                std::cerr << "no successor for vertex " << label_vertex(v) << " in extract_subgame!" << std::endl;
-                std::cerr << "successors not in subgame:";
-                for (auto curedge = outs(v); *curedge != -1; curedge++) {
-                    std::cerr << " " << label_vertex(*curedge);
-                }
-                std::cerr << std::endl;
-                abort(); // bad!
-            }
+            std::cerr << std::endl;
+            abort(); // bad!
         }
     }
 
@@ -724,11 +628,11 @@ Game::extract_subgame(const bitset& mask, std::vector<int>& subgame_to_game)
     // create mapping from game to subgame
     // also count the number of vertices in the subgame
     std::map<int, int> game_to_subgame;
-    subgame_to_game.assign(n_vertices, 0);
+    subgame_to_game.assign(nv, 0);
 
     int vertices = 0;
-    for (int v=0; v<n_vertices; v++) {
-        if (!mask[v]) continue;
+    for (auto vertex=mask.find_first(); vertex!=bitset::npos; vertex=mask.find_next(vertex)) {
+        const int v = int(vertex);
 
         // update game_to_subgame and subgame_to_game
         int w = vertices++;
@@ -736,8 +640,7 @@ Game::extract_subgame(const bitset& mask, std::vector<int>& subgame_to_game)
         game_to_subgame[v] = w;
 
         // initialize most stuff (except edges)
-        if (_label[v] != 0) res->init_vertex(w, _priority[v], _owner[v], *_label[v]);
-        else res->init_vertex(w, _priority[v], _owner[v], "");
+        res->init_vertex(w, _priority[v], _owner[v], _label[v]);
     }
 
     // now add all edges
@@ -746,10 +649,14 @@ Game::extract_subgame(const bitset& mask, std::vector<int>& subgame_to_game)
         int v = subgame_to_game[w];
         res->e_start(w);
         for (auto curedge = outs(v); *curedge != -1; curedge++) {
-            if (mask[*curedge]) res->e_add(w, game_to_subgame[*curedge]);
+            if (view.contains(*curedge)) res->e_add_unchecked(w, game_to_subgame[*curedge]);
         }
         res->e_finish();
     }
+
+#ifndef NDEBUG
+    res->assert_unique_edges();
+#endif
 
     // TODO: fix is_ordered?
 
@@ -773,15 +680,13 @@ Game::swap(Game &other)
     std::swap(_owner, other._owner);
     std::swap(_label, other._label);
     std::swap(_outvec, other._outvec);
+    std::swap(_stream_successors, other._stream_successors);
     std::swap(_outedges, other._outedges);
     std::swap(_firstouts, other._firstouts);
     std::swap(_outcount, other._outcount);
     std::swap(_inedges, other._inedges);
     std::swap(_firstins, other._firstins);
     std::swap(_incount, other._incount);
-    std::swap(solved, other.solved);
-    std::swap(winner, other.winner);
-    std::swap(strategy, other.strategy);
     std::swap(is_ordered, other.is_ordered);
     std::swap(v_allocated, other.v_allocated);
     std::swap(e_allocated, other.e_allocated);
@@ -789,62 +694,72 @@ Game::swap(Game &other)
 }
 
 void
-Game::reset_solution()
-{
-    solved.reset();
-    winner.reset();
-    memset(strategy, -1, sizeof(int[n_vertices]));
-}
-
-void
-Game::copy_solution(Game &other)
-{
-    solved = other.solved;
-    winner = other.winner;
-    memcpy(strategy, other.strategy, sizeof(int[n_vertices]));
-}
-
-void 
 Game::e_sizeup(void)
 {
-    e_allocated += e_allocated/2;
-    _outedges = (int*)realloc(_outedges, sizeof(int[e_allocated]));
-    if (_outedges == NULL) abort();
+    const auto capacity = detail::checked_edge_capacity(e_allocated, grown_edge_capacity(e_allocated));
+    _outedges.resize(capacity);
+    e_allocated = capacity;
 }
 
 void
 Game::v_sizeup(void)
 {
-    v_allocated += v_allocated/2;
+    v_allocated += v_allocated/2 + 1; // +1 so it always grows (e.g. from size 1)
     n_vertices = v_allocated;
-    _priority = (int*)realloc(_priority, sizeof(int[v_allocated]));
-    strategy = (int*)realloc(strategy, sizeof(int[v_allocated]));
-    _firstouts = (int*)realloc(_firstouts, sizeof(int[v_allocated]));
-    _outcount = (int*)realloc(_outcount, sizeof(int[v_allocated]));
-    _label = (string**)realloc(_label, sizeof(string*[v_allocated]));
-    if (_priority == (int*)0) abort();
-    if (strategy == (int*)0) abort();
-    if (_firstouts == (int*)0) abort();
-    if (_outcount == (int*)0) abort();
-    if (_label == (string**)0) abort();
+    // resize grows the arrays, value-initializing the new tail to 0
+    _priority.resize(v_allocated);
+    _firstouts.resize(v_allocated);
+    _outcount.resize(v_allocated);
+    _label.resize(v_allocated);
     _owner.resize(v_allocated);
-    solved.resize(v_allocated);
-    winner.resize(v_allocated);
 }
 
 void
 Game::v_resize(size_t newsize)
 {
+    if (newsize < static_cast<size_t>(n_vertices)) {
+        // Rows can have been streamed in any order. Pack the retained rows
+        // into a separate array so a move cannot overwrite an unread row.
+        std::vector<int> edges;
+        edges.reserve(newsize + n_edges);
+        for (size_t v = 0; v < newsize; v++) {
+            const auto row = out_edges(v);
+            const auto first = edges.size();
+            for (const int to : row) {
+                if (to >= 0 and static_cast<size_t>(to) < newsize) edges.push_back(to);
+            }
+            _firstouts[v] = first;
+            _outcount[v] = edges.size() - first;
+            edges.push_back(-1);
+        }
+        std::fill(_firstouts.begin() + newsize, _firstouts.begin() + n_vertices, 0);
+        std::fill(_outcount.begin() + newsize, _outcount.begin() + n_vertices, 0);
+        _outedges.swap(edges);
+        e_size = e_allocated = _outedges.size();
+        n_edges = e_size - newsize;
+        _inedges.clear();
+        _firstins.clear();
+        _incount.clear();
+        _in_to_out.clear();
+
+        if (!_outvec.empty()) {
+            _outvec.resize(newsize);
+            for (auto& row : _outvec) {
+                row.erase(std::remove_if(row.begin(), row.end(), [newsize](int to) {
+                    return to >= 0 and static_cast<size_t>(to) >= newsize;
+                }), row.end());
+            }
+        }
+    }
     while (newsize > v_allocated) v_sizeup();
     n_vertices = newsize;
     _owner.resize(n_vertices);
-    solved.resize(n_vertices);
-    winner.resize(n_vertices);
 }
 
 void
 Game::e_start(int source)
 {
+    if (!_stream_successors.empty()) _stream_successors.clear();
     _firstouts[source] = e_size;
     _outcount[source] = 0;
 }
@@ -853,7 +768,25 @@ void
 Game::e_add(int source, int target)
 {
     if (e_size == e_allocated) e_sizeup();
-    _outedges[e_size++] = target;
+    const int* first = outs(source);
+    const int count = _outcount[source];
+    bool repeated;
+    if (count < detail::small_successor_list) {
+        repeated = std::find(first, first + count, target) != first + count;
+    } else {
+        if (count == detail::small_successor_list or _stream_successors.empty()) {
+            _stream_successors.insert(first, first + count);
+        }
+        repeated = !_stream_successors.insert(target).second;
+    }
+    if (repeated) throw std::runtime_error(detail::repeated_edge_message(source, target));
+    e_add_unchecked(source, target);
+}
+
+void
+Game::e_add_unchecked(int source, int target)
+{
+    append_out(target);
     _outcount[source] += 1;
     n_edges++;
 }
@@ -861,30 +794,32 @@ Game::e_add(int source, int target)
 void
 Game::e_finish(void)
 {
-    if (e_size == e_allocated) e_sizeup();
-    _outedges[e_size++] = -1;
+    append_out(-1);
 }
+
+#ifndef NDEBUG
+void
+Game::assert_unique_edges() const
+{
+    std::vector<int> stamps;
+    for (int v = 0; v < n_vertices; v++) {
+        for (const int to : out_edges(v)) assert(to >= 0 and to < n_vertices);
+        assert(detail::repeated_successor(outs(v), _outcount[v], v, n_vertices, stamps) == -1);
+    }
+}
+#endif
 
 void
 Game::build_in_array(bool rebuild)
 {
-    if (_inedges != NULL) {
-        if (rebuild) {
-            delete[] _inedges;
-            delete[] _firstins;
-            delete[] _incount;
-        } else {
-            return;
-        }
-    }
+    if (!_inedges.empty() and !rebuild) return;
 
-    _inedges = new int[e_size];
-    _firstins = new int[n_vertices];
-    _incount = new int[n_vertices];
+    _inedges.assign(e_size, 0);
+    _firstins.assign(n_vertices, 0);
 
     // set incount of each vertex
 
-    memset(_incount, 0, sizeof(int[n_vertices]));
+    _incount.assign(n_vertices, 0);
     for (int v=0; v<n_vertices; v++) {
         for (auto curedge = outs(v); *curedge != -1; curedge++) {
             int to = *curedge;
@@ -903,6 +838,49 @@ Game::build_in_array(bool rebuild)
         for (auto curedge = outs(v); *curedge != -1; curedge++) {
             int to = *curedge;
             _inedges[--_firstins[to]] = v;
+        }
+    }
+}
+
+void
+Game::build_in_to_out()
+{
+    build_in_to_out(false);
+}
+
+void
+Game::build_in_to_out(bool reuse_incoming)
+{
+    // Counts may be reused only while the incoming data still describes this graph.
+    const bool reuse = reuse_incoming && !_inedges.empty();
+    if (reuse) _inedges.resize(e_size); // copies can have only N+E incoming slots
+    else _inedges.assign(e_size, 0);
+    _in_to_out.assign(e_size, -1);
+
+    if (!reuse) {
+        _firstins.assign(n_vertices, 0);
+        _incount.assign(n_vertices, 0);
+        for (int v=0; v<n_vertices; v++) {
+            for (auto curedge = outs(v); *curedge != -1; curedge++) {
+                _incount[*curedge]++;
+            }
+        }
+    }
+
+    unsigned long pos = 0;
+    for (int v=0; v<n_vertices; v++) {
+        _firstins[v] = pos + _incount[v]; // start at end!!
+        _inedges[_firstins[v]] = -1;
+        pos += (_incount[v] + 1);
+    }
+
+    const int* base = _outedges.data();
+    for (int v=0; v<n_vertices; v++) {
+        for (auto curedge = outs(v); *curedge != -1; curedge++) {
+            int to = *curedge;
+            const int slot = --_firstins[to];
+            _inedges[slot] = v;
+            _in_to_out[slot] = (int)(curedge - base);
         }
     }
 }

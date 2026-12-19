@@ -18,6 +18,7 @@
 #define PP_HPP
 
 #include <queue>
+#include <vector>
 
 #include "oink/solver.hpp"
 
@@ -30,7 +31,7 @@ public:
     virtual ~PPSolver();
     virtual void run();
 
-    int promotions;
+    uint64_t promotions;
 
 protected:
     int *inverse;
@@ -40,9 +41,15 @@ protected:
     int *region;
     int *strategy;
     bitset Z;
-    uintqueue Q;
+    std::vector<int> escape_witness;
+    int top_vertex; // highest vertex that may still be enabled
+    // entries[p]: pairs (x, m) of a member m of region p and a predecessor x of m in a higher
+    // region, recorded during attraction
+    std::vector<std::vector<std::pair<int,int>>> entries;
 
-    void attract(int prio);
+    bool isTopmost(int priority);
+
+    void attract(int prio, size_t first = 0);
     void promote(int from, int to);
     void resetRegion(int priority);
     bool setupRegion(int index, int priority, bool mustReset);

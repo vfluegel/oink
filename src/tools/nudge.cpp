@@ -43,8 +43,7 @@ tarjan(Game *game, int n, std::vector<int> &res, bool nonempty)
 {
     // initialize
     unsigned n_vertices = game->vertexcount();
-    int *low = new int[n_vertices];
-    memset(low, 0, sizeof(int[n_vertices]));
+    int *low = new int[n_vertices]();
     int pre = 0;
 
     // search stack "st"
@@ -234,7 +233,13 @@ main(int argc, char **argv)
         ("minmax", "Turn a mingame into a maxgame and vice versa")
         ;
     opts.parse_positional(std::vector<std::string>({"input", "output"}));
-    auto options = opts.parse(argc, argv);
+    cxxopts::ParseResult options;
+    try {
+        options = opts.parse(argc, argv);
+    } catch (const cxxopts::exceptions::exception& e) {
+        std::cerr << e.what() << std::endl;
+        return 1;
+    }
 
     if (options.count("help")) {
         std::cout << opts.help() << std::endl;

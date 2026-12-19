@@ -29,6 +29,7 @@ int
 DPSolver::getRegionStatus(int i, int p)
 {
     const int pl = p&1;
+    int lowest = -1; // the lowest higher region an opponent vertex can escape to
 
     // check if the region is closed in the subgame
     for (int j=i; j>=0 && priority(j)==p; j--) {
@@ -48,13 +49,16 @@ DPSolver::getRegionStatus(int i, int p)
                 int r = region[to];
                 if (region_[to] > r) r = region_[to]; // update from region_
                 if (r < p) return -2; // open
+                if (r > p && (r < lowest || lowest == -1)) lowest = r;
             }
         }
     }
-    // closed in the subgame, so find lowest higher region for possible promotion
-    int lowest = -1;
+    // closed in the subgame; without higher regions it is a dominion (delayed promotions
+    // only target existing regions and are dropped after every dominion)
+    if (isTopmost(p)) return -1;
+    // find lowest higher region for possible promotion (the heads were scanned above)
     for (auto j : regions[p]) {
-        if (owner(j) != pl) {
+        if (owner(j) != pl and priority(j) != p) {
             // losing node, find lowest higher ...
             for (auto curedge = outs(j); *curedge != -1; curedge++) {
                 int to = *curedge;
@@ -95,11 +99,11 @@ DPSolver::run()
 
     // reset statistics
     promotions = 0;
-    int performances = 0;
+    uint64_t performances = 0;
 
     // set to track delayed promotions
     std::vector<int> P;
-    int del0=0, del1=0, discarded=0;
+    uint64_t del0=0, del1=0, discarded=0;
 
     /**
      * Two loops: the outer (normal) loop, and the inner (promotion-chain) loop.
@@ -118,7 +122,9 @@ DPSolver::run()
             if (max == -1) break; // done
 
             // perform delayed promotions of highest player
+#ifndef NDEBUG
             if (trace) logger << "performing delayed promotions of player " << (max&1) << std::endl;
+#endif
             performances++;
             for (int i=0; i<nodecount(); i++) {
                 if (region[i] == -2) continue;
@@ -141,7 +147,9 @@ DPSolver::run()
                 promotions += del0;
                 discarded += del1;
             }
+#ifndef NDEBUG
             if (trace) logger << "finished performing delayed promotions" << std::endl;
+#endif
             i = inverse[max];
             del1 = del0 = 0;
             continue;
@@ -176,7 +184,9 @@ DPSolver::run()
         if (setupRegion(i, p, reset)) {
             // region not empty, maybe promote
             while (true) {
+#ifndef NDEBUG
                 if (trace >= 2) reportRegion(p);
+#endif
                 int res = getRegionStatus(i, p);
                 if (res == -2) {
                     // not closed, skip to next priority and break inner loop
@@ -222,6 +232,7 @@ DPSolver::run()
                     }
                     if (locked) {
                         // found delayed promotion
+#ifndef NDEBUG
                         if (trace) {
                             if (trace >= 2) {
                                 logger << "\033[1;33mdelayed \033[36m" << p << " \033[37mto \033[36m" << res << "\033[m:";
@@ -233,6 +244,7 @@ DPSolver::run()
                                 logger << "\033[1;33mdelayed \033[36m" << p << " \033[37mto \033[36m" << res << "\033[m" << std::endl;
                             }
                         }
+#endif
                         delayed++;
                         if (p&1) del1++;
                         else del0++;

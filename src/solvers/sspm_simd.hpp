@@ -18,7 +18,9 @@
 #define SSPM_SIMD_HPP
 
 #include "oink/solver.hpp"
+#include <cstddef>
 #include <experimental/simd>
+#include <cstring>
 
 namespace stdx = std::experimental;
 using simd_uint16 = stdx::fixed_size_simd<uint16_t, 16>;
@@ -58,6 +60,7 @@ protected:
 
     // Flat arrays: pm_bits[node*16 + lane], pm_masks[node*16 + lane]
     // This eliminates vector<vector> double-indirection for cache-friendly access.
+    static constexpr std::size_t lanes = simd_uint16::size();
     std::vector<uint16_t> pm_bits;
     std::vector<uint16_t> pm_masks;
     // Levels are int (can exceed 255 for large games); flat array stride 16.
@@ -83,37 +86,37 @@ protected:
 
     // Copy pm[idx] into tmp
     inline void to_tmp(int idx) {
-        tmp_bits.copy_from(&pm_bits[idx*16], stdx::element_aligned);
-        tmp_masks.copy_from(&pm_masks[idx*16], stdx::element_aligned);
-        std::memcpy(tmp_levels, &pm_levels[idx*16], 16 * sizeof(int));
+        tmp_bits.copy_from(&pm_bits[idx * lanes], stdx::element_aligned);
+        tmp_masks.copy_from(&pm_masks[idx * lanes], stdx::element_aligned);
+        std::memcpy(tmp_levels, &pm_levels[idx * lanes], lanes * sizeof(int));
         tmp_nlanes = pm_nlanes[idx];
     }
     // Copy tmp into pm[idx]
     inline void from_tmp(int idx) {
-        tmp_bits.copy_to(&pm_bits[idx*16], stdx::element_aligned);
-        tmp_masks.copy_to(&pm_masks[idx*16], stdx::element_aligned);
-        std::memcpy(&pm_levels[idx*16], tmp_levels, 16 * sizeof(int));
+        tmp_bits.copy_to(&pm_bits[idx * lanes], stdx::element_aligned);
+        tmp_masks.copy_to(&pm_masks[idx * lanes], stdx::element_aligned);
+        std::memcpy(&pm_levels[idx * lanes], tmp_levels, lanes * sizeof(int));
         pm_nlanes[idx] = tmp_nlanes;
     }
     // Copy pm[idx] into best
     inline void to_best(int idx) {
-        best_bits.copy_from(&pm_bits[idx*16], stdx::element_aligned);
-        best_masks.copy_from(&pm_masks[idx*16], stdx::element_aligned);
-        std::memcpy(best_levels, &pm_levels[idx*16], 16 * sizeof(int));
+        best_bits.copy_from(&pm_bits[idx * lanes], stdx::element_aligned);
+        best_masks.copy_from(&pm_masks[idx * lanes], stdx::element_aligned);
+        std::memcpy(best_levels, &pm_levels[idx * lanes], lanes * sizeof(int));
         best_nlanes = pm_nlanes[idx];
     }
     // Copy best into pm[idx]
     inline void from_best(int idx) {
-        best_bits.copy_to(&pm_bits[idx*16], stdx::element_aligned);
-        best_masks.copy_to(&pm_masks[idx*16], stdx::element_aligned);
-        std::memcpy(&pm_levels[idx*16], best_levels, 16 * sizeof(int));
+        best_bits.copy_to(&pm_bits[idx * lanes], stdx::element_aligned);
+        best_masks.copy_to(&pm_masks[idx * lanes], stdx::element_aligned);
+        std::memcpy(&pm_levels[idx * lanes], best_levels, lanes * sizeof(int));
         pm_nlanes[idx] = best_nlanes;
     }
     // Copy tmp into best
     inline void tmp_to_best() {
         best_bits = tmp_bits;
         best_masks = tmp_masks;
-        std::memcpy(best_levels, tmp_levels, 16 * sizeof(int));
+        std::memcpy(best_levels, tmp_levels, lanes * sizeof(int));
         best_nlanes = tmp_nlanes;
     }
 
@@ -140,7 +143,7 @@ protected:
         simd_uint16 stp_v;
         stp_v.copy_from(stp_arr, stdx::element_aligned);
         simd_uint16_mask smaller_than_p = has_bits and (stp_v > simd_uint16(0));
-        return stdx::find_last_set(smaller_than_p);
+        return stdx::none_of(smaller_than_p) ? -1 : stdx::find_last_set(smaller_than_p);
     }
 
     // Render pm[idx] to given ostream
@@ -179,8 +182,8 @@ protected:
         return node;
     }
 
-    int lift_count = 0;
-    int lift_attempt = 0;
+    uint64_t lift_count = 0;
+    uint64_t lift_attempt = 0;
 
     void run(int nbits, int depth, int player);
 };

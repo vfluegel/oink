@@ -25,26 +25,24 @@
 #include "oink/oink.hpp"
 #include "oink/solvers.hpp"
 #include "oink/solver.hpp"
+#include "verifier.hpp"
 #include "lace.h"
 
 namespace pg {
 
-Oink::Oink(Game &game, std::ostream &out) : game(&game), logger(out), todo(game.vertexcount()), disabled(game.getSolved())
+Oink::Oink(Game &game, std::ostream &out, bool build_in_edges) : game(&game), solution_(game.vertexcount()), logger(out), todo(game.vertexcount()), disabled(solution_.solved())
 {
     // ensure the vertices are ordered properly
     game.ensure_sorted();
-    // ensure arrays are built, but don't rebuild
-    game.build_in_array(false);
+    // build the in-edge array now, unless asked to defer it; then it is built on first use:
+    // by flush() and solveTrivialCycles(), and by run() if the solver needs it
+    if (build_in_edges) game.build_in_array(false); // no-op if already built
 
-    // initialize outcount (for flush)
+    // initialize outcount (for flush): the number of non-disabled successors. Nothing is
+    // solved or disabled yet, so this is the out-degree of every vertex.
+    assert(disabled.none());
     outcount = new int[game.vertexcount()];
-    for (int i=0; i<game.vertexcount(); i++) {
-        outcount[i] = 0;
-        const int *ptr = game.outedges() + game.firstout(i);
-        for (int to = *ptr; to != -1; to = *++ptr) {
-            if (!disabled[to]) outcount[i]++; // only count the non-disabled subgame
-        }
-    }
+    for (int i=0; i<game.vertexcount(); i++) outcount[i] = game.outcount(i);
 }
 
 Oink::~Oink()
@@ -210,6 +208,7 @@ Oink::solveTrivialCycles()
             }
 
             // Set strategies for all nodes in the SCC via backward search
+            game->build_in_array(false); // no-op if already built
             q.push(max_pr_n);
             while (!q.empty()) {
                 int cur = q.front();
@@ -318,10 +317,10 @@ Oink::solve(int node, int win, int strategy)
     // */
 
 #ifndef NDEBUG
-    if (game->isSolved(node) or disabled[node]) LOGIC_ERROR;
+    if (solution_.is_solved(node) or disabled[node]) LOGIC_ERROR;
 #endif
 
-    game->solve(node, win, strategy);
+    solution_.solve(node, win, game->owner(node) == win ? strategy : -1);
     disabled[node] = true; // disable
     todo.push(node);
 }
@@ -331,13 +330,14 @@ Oink::flush()
 {
     // the <todo> queue contains vertex that are marked as solved
 
+    if (todo.nonempty()) game->build_in_array(false); // no-op if already built
     while (todo.nonempty()) {
         int v = todo.pop();
-        bool winner = game->getWinner(v);
+        bool winner = solution_.winner(v);
 
         for (auto curedge = game->ins(v); *curedge != -1; curedge++) {
             int from = *curedge;
-            if (!game->isSolved(from) and !disabled[from]) {
+            if (!solution_.is_solved(from) and !disabled[from]) {
                 if (game->owner(from) == winner) {
                     // node of winner
                     solve(from, winner, v);
@@ -377,7 +377,7 @@ Oink::solveLoop()
     if (bottomSCC) {
         do {
             // disable all solved vertices
-            disabled = game->getSolved();  // copy assignment
+            disabled = solution_.solved();  // copy assignment
 
             // solve bottom SCC
             std::vector<int> sel;
@@ -387,31 +387,41 @@ Oink::solveLoop()
             for (int i : sel) disabled[i] = false;
 
             logger << "solving bottom SCC of " << sel.size() << " nodes (";
-            logger << game->count_unsolved() << " nodes left)" << std::endl;
+            logger << (game->nodecount() - (long)solution_.solved().count()) << " nodes left)" << std::endl;
 
             // solve current subgame
             auto s = Solvers::construct(*solver, *this, *game);
             if (!s->parseOptions(options)) {
                 logger << "error parsing options: " << options << std::endl;
-                exit(-1);
+                throw std::runtime_error("invalid solver options: "+options);
             }
+            algorithm_executed_ = true;
             s->run();
 
-            // flush the todo buffer
+            // Attract to the vertices solved in this round over the whole unsolved game. Any
+            // attraction so far (flush() by the solver itself) only saw the SCC. Otherwise a vertex
+            // outside the SCC can be left with only edges into solved vertices, which the next
+            // subgame does not see. The SCC is now solved, so its own vertices are not updated.
+            todo.clear();
+            for (int v : sel) {
+                if (solution_.is_solved(v)) todo.push(v);
+            }
+            disabled = solution_.solved();
             flush();
-        } while (!game->game_solved());
+        } while (!((unsigned long)game->nodecount() == solution_.solved().count()));
     } else {
         do {
             // disable all solved vertices
-            disabled = game->getSolved();
+            disabled = solution_.solved();
 
             // solve current subgame
             auto s = Solvers::construct(*solver, *this, *game);
             bool fullSolver = true; // every solver is actually a full solver
             if (!s->parseOptions(options)) {
                 logger << "error parsing options: " << options << std::endl;
-                exit(-1);
+                throw std::runtime_error("invalid solver options: "+options);
             }
+            algorithm_executed_ = true;
             s->run();
 
             if (fullSolver) {
@@ -421,7 +431,7 @@ Oink::solveLoop()
             } else {
                 // flush the todo buffer
                 flush();
-                auto c = game->count_unsolved();
+                auto c = (game->nodecount() - (long)solution_.solved().count());
                 logger << c << " nodes left." << std::endl;
                 if (c == 0) return;
             }
@@ -432,8 +442,13 @@ Oink::solveLoop()
 void
 Oink::run()
 {
+    algorithm_executed_ = false;
+    parallel_ = false;
     using namespace std::chrono;
     auto time_before = high_resolution_clock::now();
+
+    const bool has_partial_solution = solution_.solved().any();
+    if (has_partial_solution) Verifier(*game, solution_, logger).checkClosure();
 
     /**
      * Now inflate / compress / renumber...
@@ -451,11 +466,12 @@ Oink::run()
 
     /**
      * Deal with partial solutions
-     * TODO: test this code, or maybe disable partial solutions and only accept full solutions for verification??
      */
-    if (game->getSolved().any()) {
+    if (has_partial_solution) {
+        // Preprocessors must also exclude the installed partial solution.
+        disabled = solution_.solved();
         for (int v=0; v<game->vertexcount(); v++) {
-            if (game->isSolved(v)) todo.push(v);
+            if (solution_.is_solved(v)) todo.push(v);
         }
         flush();
     }
@@ -485,7 +501,7 @@ Oink::run()
 
     auto time_mid = high_resolution_clock::now();
 
-    if (game->game_solved()) {
+    if (((unsigned long)game->nodecount() == solution_.solved().count())) {
         double preprocess_time = duration_cast<duration<double>>(time_mid - time_before).count();
         logger << "preprocessing took " << std::fixed << std::setprecision(6) << preprocess_time << " sec." << std::endl;
         logger << "solved by preprocessor." << std::endl;
@@ -497,34 +513,41 @@ Oink::run()
         return;
     }
 
-    // building these arrays is not really a preprocessing step in my opinion
-    time_mid = high_resolution_clock::now();
+    const bool parallel_solver = Solvers::isParallel(*solver);
+    parallel_ = parallel_solver and workers >= 0;
+    if (parallel_solver and !parallel_) {
+        const std::string fallback = Solvers::sequentialFallback(*solver);
+        if (!fallback.empty()) {
+            logger << "solving with " << fallback << " instead of " << *solver << std::endl;
+            if (!options.empty()) logger << "(not using the options of " << *solver << ": " << options << ")" << std::endl;
+            solver = fallback;
+            options = "";
+        }
+    }
 
-    /**
-     * Start Lace if we are parallel
-     * - if parallel solver, -w [0..N] and Lace is not running, start Lace
-     * - if parallel solver, -w -1, run sequential anyway
-     * - if sequential solver, run sequantial
-     */
+    // building these arrays is not really a preprocessing step in my opinion
+    if (Solvers::needsInEdges(*solver)) game->build_in_array(false); // no-op if already built
+    time_mid = high_resolution_clock::now();
 
     logger << "solving using " << Solvers::desc(*solver) << std::endl;
 
-    if (Solvers::isParallel(*solver)) {
-        if (workers >= 0) {
-            if (lace_worker_count() == 0) { // FIXME we should use lace_is_running or something like that, but it doesn't exist yet
-                lace_start(workers, 0, 0);
-                logger << "initialized Lace with " << lace_worker_count() << " workers" << std::endl;
-                solve_loop(this);
-                lace_stop();
-            } else {
-                logger << "running parallel (Lace already initialized)" << std::endl;
-                solveLoop();
-            }
+    if (parallel_) {
+        // start Lace, unless it is already running, with a task deque per worker that fits a
+        // task for every vertex: zlk's parallel attractor can have that many spawned at once,
+        // more than Lace's default of 100000 (Lace reserves the deques lazily, so this costs no
+        // memory up front)
+        // (not lace_worker_count(): Lace keeps its worker count after lace_stop)
+        if (!lace_is_running()) {
+            lace_start(workers, std::max<size_t>(100000, (size_t)game->vertexcount()+1000), 0);
+            logger << "initialized Lace with " << lace_worker_count() << " workers" << std::endl;
+            solve_loop(this);
+            lace_stop();
         } else {
-            logger << "running sequentially" << std::endl;
+            logger << "running parallel (Lace already initialized)" << std::endl;
             solveLoop();
         }
     } else {
+        if (Solvers::isParallel(*solver) and workers < 0) logger << "running sequentially" << std::endl;
         solveLoop();
     }
 

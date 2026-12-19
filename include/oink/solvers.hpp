@@ -57,12 +57,68 @@ public:
         return instance().solvers[id].description;
     }
 
+    enum class Family {
+        TangleLearning, ProgressMeasures, FixpointIteration, PriorityPromotion,
+        StrategyImprovement, Zielonka, Other
+    };
+    static Family family(const std::string& id)
+    {
+        const auto it = instance().solvers.find(id);
+        return it == instance().solvers.end() ? Family::Other : it->second.family;
+    }
+    static std::string familyName(Family family);
+    static std::vector<std::string> getSolverIDsByFamily();
+
+    /** Configuration syntax for this solver; empty when it accepts no options. */
+    static std::string optionsHelp(const std::string& id)
+    {
+        const auto it = instance().solvers.find(id);
+        return it == instance().solvers.end() ? std::string() : it->second.optionsHelp;
+    }
+
+    /** Validate with the solver parser, without solving or modifying an input game. */
+    static bool validateOptions(const std::string& id, const std::string& options, std::ostream& errors);
+
+    static bool hasOptions(const std::string& id) { return !optionsHelp(id).empty(); }
+
+    /** Experimental entries may be hidden by solver-selection interfaces. */
+    static bool isExperimental(const std::string& id)
+    {
+        const auto it = instance().solvers.find(id);
+        return it != instance().solvers.end() && it->second.experimental;
+    }
+
     /**
      * Get whether solver <id> can be run in parallel
      */
     static bool isParallel(const std::string& id)
     {
         return instance().solvers[id].isParallel;
+    }
+
+    /**
+     * Deprecated. Always returns 0, as parallel solving has no minimum game size.
+     */
+    static long parallelMinVertices(const std::string&) { return 0; }
+
+    /**
+     * Get the solver used when <id> runs without workers, or "" if <id> itself
+     * has sequential code.
+     */
+    static std::string sequentialFallback(const std::string& id)
+    {
+        auto it = instance().solvers.find(id);
+        return it == instance().solvers.end() ? std::string() : it->second.sequentialFallback;
+    }
+
+    /**
+     * Get whether solver <id> requires in-edges before solving; true if unknown.
+     * A solver that builds them lazily may return false.
+     */
+    static bool needsInEdges(const std::string& id)
+    {
+        auto it = instance().solvers.find(id);
+        return it == instance().solvers.end() or it->second.needsInEdges;
     }
 
     /**
@@ -79,6 +135,7 @@ public:
      * Add a solver to the set of solvers
      */
     static void add(const std::string& id, const std::string& description, bool isParallel, const SolverConstructor& constructor);
+    static void add(const std::string& id, const std::string& description, bool isParallel, const SolverConstructor& constructor, const std::string& optionsHelp, bool experimental = false);
 
     static std::set<std::string> getSolverIDs()
     {
@@ -94,6 +151,12 @@ private:
         std::string description;
         bool isParallel;
         SolverConstructor constructor;
+        bool experimental = false;
+        bool needsInEdges = true;
+        std::string sequentialFallback = "";
+        std::string optionsHelp = "";
+        Family family = Family::Other;
+        int familyOrder = 0;
     };
 
     std::map<std::string, SolverInfo> solvers;
@@ -108,9 +171,9 @@ private:
     /**
      * Add a solver to the set of solvers
      */
-    void _add(const std::string& id, const std::string& description, bool isParallel, const SolverConstructor& constructor)
+    void _add(const std::string& id, const std::string& description, bool isParallel, const SolverConstructor& constructor, bool experimental = false)
     {
-        solvers[id] = {description, isParallel, constructor};
+        solvers[id] = {description, isParallel, constructor, experimental};
     }
 };
 

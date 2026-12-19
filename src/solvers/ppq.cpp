@@ -30,7 +30,8 @@ namespace pg {
  * In <solve>, the left/right sides of the universal tree follow from Lehtinen et al's version.
  */
 
-PPQSolver::PPQSolver(Oink& oink, Game& game) : Solver(oink, game)
+PPQSolver::PPQSolver(Oink& oink, Game& game)
+    : Solver(oink, game), escape_witness(game.nodecount(), -1)
 {
 }
 
@@ -38,50 +39,116 @@ PPQSolver::~PPQSolver()
 {
 }
 
-/**
- * Attract vertices in <R> from subgame <Y> to <v> in region <Z> as player <pl>.
- * We attract only vertices in <R>, but the opponent may escape to <R> and <Y>.
- * Attracted vertices are added to <Z> and to the queue <Q>.
- */
-void
-PPQSolver::attractVertices(const int pl, const int v, bitset &Z, bitset &R, bitset &Y)
+/** Vertex <v> leaves its r or u region, for the region sizes. */
+inline void
+PPQSolver::leave(int v)
 {
-    auto curedge = ins(v);
-    for (int from = *curedge; from != -1; from = *++curedge) {
-        if (Z[from]) {
-            // already in Z, set strategy if not yet set
-            if (owner(from) == pl and str[from] == -1) {
+    if (r[v] != -1) {
+        if (--rsize[r[v]] == 0) rprios[r[v]] = false;
+    } else if (u[v] != -1) {
+        if (--usize[u[v]] == 0) uprios[u[v]] = false;
+    }
+}
+
+/** Vertex <v> enters its r or u region, for the region sizes. */
+inline void
+PPQSolver::enter(int v)
+{
+    if (r[v] != -1) {
+        if (rsize[r[v]]++ == 0) rprios[r[v]] = true;
+    } else if (u[v] != -1) {
+        if (usize[u[v]]++ == 0) uprios[u[v]] = true;
+    }
+}
+
+/** Move vertex <v> to the r region of priority <p>. */
+inline void
+PPQSolver::setR(int v, int p)
+{
+    if (r[v] == p) return;
+    leave(v);
+    r[v] = p;
+    u[v] = -1;
+    enter(v);
+}
+
+/** Move vertex <v> to the u region of priority <p>. */
+inline void
+PPQSolver::setU(int v, int p)
+{
+    if (u[v] == p) return;
+    leave(v);
+    r[v] = -1;
+    u[v] = p;
+    enter(v);
+}
+
+/**
+ * Is any vertex of G in an r or u region of priority at most <p>?
+ * All such vertices are at most the vtop of a call at priority <p>, so this is false
+ * exactly when the vtop scan of that call would end at -1, but costs no scan.
+ */
+bool
+PPQSolver::anyUpTo(int p)
+{
+    if (p < 0) return false;
+    const auto a = rprios.find_first();
+    const auto b = uprios.find_first();
+    return (a != bitset::npos and (int)a <= p) or (b != bitset::npos and (int)b <= p);
+}
+
+/** Add predecessors that can be attracted to the current region. */
+void
+PPQSolver::attractVertices(int pl, int v, bitset &Z)
+{
+    for (auto edge = ins(v); *edge != -1; ++edge) {
+        const int from = *edge;
+        if (!candidates[from]) continue;
+        const bool ours = owner(from) == pl;
+        if (!ours) {
+            auto out = outs(from);
+            // The first successor is often an escape in low-degree games.
+            // Avoid touching the witness cache in that common case.
+            if (*out != -1 && candidates[*out]) continue;
+            // Revalidate against the current candidate set after region changes.
+            const int witness = escape_witness[from];
+            if (witness != -1 && candidates[witness]) continue;
+            if (*out != -1) ++out;
+            for (; *out != -1; ++out) {
+                const int to = *out;
+                if (candidates[to]) break;
+            }
+            if (*out != -1) {
+                escape_witness[from] = *out;
+                continue;
+            }
+        }
+        Z[from] = true;
+        candidates[from] = false;
+        str[from] = ours ? v : -1;
+        Q.push(from);
 #ifndef NDEBUG
-                if (trace >= 3) {
-                    logger << "\033[1;37msetting strategy of \033[36m" << label_vertex(from) << "\033[m to \033[1;36m" << label_vertex(v) << "\033[m" << std::endl;
-                }
+        if (trace >= 3) {
+            logger << "attracted " << label_vertex(from) << " by " << pl;
+            if (ours) logger << " via " << label_vertex(v);
+            logger << std::endl;
+        }
 #endif
-                str[from] = v;
+    }
+}
+
+/** Fill in strategies for the seeds after the attraction is complete. */
+void
+PPQSolver::finishSeeds(int pl, const bitset& Z, unsigned seeds)
+{
+    for (unsigned i = 0; i < seeds; ++i) {
+        const int v = Q[i];
+        if (owner(v) != pl || str[v] != -1) continue;
+        for (auto edge = outs(v); *edge != -1; ++edge) {
+            if (Z[*edge]) {
+                str[v] = *edge;
+                break;
             }
-        } else if (R[from]) {
-            // a vertex in <R> that is not yet in <Z>
-            if (owner(from) != pl) {
-                // check each exit
-                bool escapes = false;
-                auto curedge = outs(from);
-                for (int to = *curedge; !escapes and to != -1; to = *++curedge) {
-                    // check if escapes to a vertex in <R> or <Y> that is not in <Z>
-                    if (!Z[to] and (R[to] or Y[to])) escapes = true;
-                }
-                if (escapes) continue;
-            }
-            // vertex does not escape, so attract it
-            Z[from] = true;
-            str[from] = owner(from) == pl ? v : -1;
-            Q.push(from);
-#ifndef NDEBUG
-            // maybe report event
-            if (trace >= 3) {
-                logger << "\033[1;37mattracted \033[36m" << label_vertex(from) << "\033[m by \033[1;36m" << pl << "\033[m";
-                if (owner(from) == pl) logger << " (via " << label_vertex(v) << ")" << std::endl;
-                else logger << " (forced)" << std::endl;
-            }
-#endif
         }
     }
 }
@@ -143,7 +210,9 @@ PPQSolver::maybePromote(int pr, int pl, bitset &R, bitset &L)
 
     if (best_r == INT_MAX && best_u == INT_MAX) {
         // dominion
+#ifndef NDEBUG
         if (trace) logger << "\033[1;38;5;201mdominion \033[36m" << pr << "\033[m" << std::endl;
+#endif
 
         // the idea is to add R to the winning region, then attract more from G to the winning region
         // and remove won vertices from G, and from r, and from u.
@@ -155,20 +224,27 @@ PPQSolver::maybePromote(int pr, int pl, bitset &R, bitset &L)
             Q.push(v);
         }
 
-        while (Q.nonempty()) {
-            int v = Q.pop();
+        const unsigned w_seeds = Q.size();
+        candidates = G;
+        candidates -= W;
+        for (unsigned i = 0; i < Q.size(); ++i) {
+            const int v = Q[i];
             G[v] = false;
+            leave(v);
             r[v] = -1;
             u[v] = -1;
-            attractVertices(pl, v, W, G, G);
+            attractVertices(pl, v, W);
         }
+        finishSeeds(pl, W, w_seeds);
+        Q.clear();
     } else if (best_u < best_r) {
+#ifndef NDEBUG
         if (trace) logger << "\033[1;33mpromoted \033[36m" << pr << " \033[37mto \033[36mu " << best_u << "\033[m" << std::endl;
+#endif
 
         // attract R to u, then continue attracting...
         for (auto v = R.find_first(); v != bitset::npos; v = R.find_next(v)) {
-            u[v] = best_u;
-            r[v] = -1;
+            setU(v, best_u);
             Q.push(v);
         }
 
@@ -182,18 +258,24 @@ PPQSolver::maybePromote(int pr, int pl, bitset &R, bitset &L)
         /**
          * Since R is everything that was attracted, we can just attract to R from L...
          */
-        while (Q.nonempty()) {
-            int v = Q.pop();
-            u[v] = best_u;
-            r[v] = -1;
-            attractVertices(pl, v, R, L, L);
+        const unsigned r_seeds = Q.size();
+        candidates = L;
+        candidates -= R;
+        for (unsigned i = 0; i < Q.size(); ++i) {
+            const int v = Q[i];
+            setU(v, best_u);
+            attractVertices(pl, v, R);
         }
+        finishSeeds(pl, R, r_seeds);
+        Q.clear();
     } else {
+#ifndef NDEBUG
         if (trace) logger << "\033[1;33mpromoted \033[36m" << pr << " \033[37mto \033[36mr " << best_r << "\033[m" << std::endl;
+#endif
 
         // attract R to r, then continue attracting...
         for (auto v = R.find_first(); v != bitset::npos; v = R.find_next(v)) {
-            r[v] = best_r;
+            setR(v, best_r);
             Q.push(v);
         }
 
@@ -207,76 +289,94 @@ PPQSolver::maybePromote(int pr, int pl, bitset &R, bitset &L)
         /**
          * Since R is everything that was attracted, we can just attract to R from L...
          */
-        while (Q.nonempty()) {
-            int v = Q.pop();
-            r[v] = best_r;
-            u[v] = -1;
-            attractVertices(pl, v, R, L, L);
+        const unsigned r_seeds = Q.size();
+        candidates = L;
+        candidates -= R;
+        for (unsigned i = 0; i < Q.size(); ++i) {
+            const int v = Q[i];
+            setR(v, best_r);
+            attractVertices(pl, v, R);
         }
+        finishSeeds(pl, R, r_seeds);
+        Q.clear();
     }
 
     // At this point, because of the promotions, it is possible that some vertices are attracted to higher regions...
     // So we perform the "maximize" operation now; it's not precise, but it's sufficient.
 
-    // The maximize operation here considers the entire game.
-    // We find the next highest vtop, which is the highest u or r, s.t. u 8 > r 8 > u 7 > r 7
-    // Then simply set R to all vertices currently in that region, and attract from the remainder of the game
-    // Continue this until the game is empty or the highest r equals pr.
-
-    L = G;
-    while (L.any()) {
-        // Find highest vtop to attract to
-        int vtop = L.find_last();
-        for (auto v = L.find_first(); v != bitset::npos; v = L.find_next(v)) {
-            if (r[vtop] != -1) {
-                if (r[v] > r[vtop] or u[v] >= r[vtop]) vtop = v;
-            } else {
-                if (r[v] > u[vtop] or u[v] > u[vtop]) vtop = v;
-            }
-        }
-        if (r[vtop] != -1) {
-            // it's an r
-            int apr = r[vtop];
-            if (apr <= pr) break; // stop attracting below pr, because that results in errors
-#ifndef NDEBUG
-            if (trace >= 2) logger << "maximizing to r " << r[vtop] << std::endl;
-#endif
-            R.reset();
-            for (auto v = L.find_first(); v != bitset::npos; v = L.find_next(v)) {
-                if (r[v] == apr) {
-                    R[v] = true;
-                    Q.push(v);
+    // A u region ranks just above an r region of the same priority. Keep
+    // the seeds of the highest region in FIFO order while scanning L.
+    //
+    // A vertex keeps its rank until it is attracted, and then it leaves L.
+    // So we scan L only once: the vertices of the highest rank go to Q, and
+    // those of the lower ranks above the cutoff to a bucket per rank. Then we
+    // attract to each rank in descending order, seeded by those vertices of
+    // the rank that are still in L. These are the same rounds as rescanning L
+    // for the highest rank, but cost one scan of L plus the number of ranks
+    // above the cutoff. Between rounds, <candidates> is exactly L, so we do
+    // not need L itself.
+    const int64_t cutoff = 2LL * pr;
+    int64_t top = cutoff;
+    for (auto v = G.find_first(); v != bitset::npos; v = G.find_next(v)) {
+        assert((r[v] == -1) != (u[v] == -1));
+        const int64_t rank = r[v] != -1 ? 2LL * r[v] : 2LL * u[v] + 1;
+        if (rank <= cutoff) continue;
+        if (rank > top) {
+            // the vertices of the previous highest rank go to its bucket
+            if (top > cutoff) {
+                for (unsigned i = 0; i < Q.size(); ++i) {
+                    rank_next[Q[i]] = rank_first[top];
+                    rank_first[top] = Q[i];
                 }
             }
-            while (Q.nonempty()) {
-                int v = Q.pop();
-                r[v] = apr;
-                u[v] = -1;
-                attractVertices(apr&1, v, R, L, L);
-            }
+            Q.clear();
+            top = rank;
+        }
+        if (rank == top) {
+            Q.push(v);
         } else {
-            // it's a u
-            int apr = u[vtop];
-            if (apr < pr) break; // no need to investigate further (but this also probably never occurs)
-#ifndef NDEBUG
-            if (trace >= 2) logger << "maximizing to u " << u[vtop] << std::endl;
-#endif
-            R.reset();
-            for (auto v = L.find_first(); v != bitset::npos; v = L.find_next(v)) {
-                if (u[v] == apr) {
-                    R[v] = true;
-                    Q.push(v);
-                }
-            }
-            while (Q.nonempty()) {
-                int v = Q.pop();
-                u[v] = apr;
-                r[v] = -1;
-                attractVertices(1-(apr&1), v, R, L, L);
-            }
+            // prepend, so each bucket is in descending vertex order
+            rank_next[v] = rank_first[rank];
+            rank_first[rank] = v;
         }
-
-        L -= R;
+    }
+    candidates = G;
+    R.reset();
+    for (int64_t best = top; best > cutoff; best--) {
+        if (best != top) {
+            // the vertices of this rank that are still in L, in ascending order
+            for (int v = rank_first[best]; v != -1; v = rank_next[v]) {
+                if (candidates[v]) Q.push(v);
+            }
+            rank_first[best] = -1;
+            if (Q.empty()) continue;
+            std::reverse(&Q[0], &Q[0] + Q.size());
+        }
+        const unsigned seeds = Q.size();
+        for (unsigned i = 0; i < seeds; ++i) {
+            R[Q[i]] = true;
+            candidates[Q[i]] = false;
+        }
+        const int apr = int(best / 2);
+        const bool is_u = (best & 1) != 0;
+        const int attractor = (apr & 1) ^ is_u;
+#ifndef NDEBUG
+        if (trace >= 2) logger << "maximizing to " << (is_u ? 'u' : 'r') << ' ' << apr << std::endl;
+#endif
+        for (unsigned i = 0; i < Q.size(); ++i) {
+            const int v = Q[i];
+            if (is_u) setU(v, apr);
+            else setR(v, apr);
+            attractVertices(attractor, v, R);
+        }
+        finishSeeds(attractor, R, seeds);
+        // empty R for the next round, by its members if they are few
+        if (Q.size() < R.size() / 64) {
+            for (unsigned i = 0; i < Q.size(); ++i) R[Q[i]] = false;
+        } else {
+            R.reset();
+        }
+        Q.clear();
     }
 
 #ifndef NDEBUG
@@ -299,6 +399,9 @@ PPQSolver::solve(int vtop, const int pr, const int prc, const int pe, const int 
     // no state change
     if (po == 0 || pe == 0) return;
 
+    // if the game of this call is empty, return without walking vtop down to -1
+    if (!anyUpTo(pr)) return; // empty game, bye
+
     // move vtop to the true top, then check for game emptiness
     while (vtop >= 0 and (!G[vtop] or r[vtop] > pr or u[vtop] > pr)) vtop--;
     if (vtop == -1) return; // empty game, bye
@@ -317,6 +420,7 @@ PPQSolver::solve(int vtop, const int pr, const int prc, const int pe, const int 
 
     // after the left side, a lot can be changed, find our new vtop
 
+    if (!anyUpTo(pr)) return; // empty game, bye
     while (vtop >= 0 and (!G[vtop] or r[vtop] > pr or u[vtop] > pr)) vtop--;
     if (vtop == -1) return; // empty game, bye
 
@@ -343,12 +447,17 @@ PPQSolver::solve(int vtop, const int pr, const int prc, const int pe, const int 
 
     // Attract for pl from L to R
 
-    while (Q.nonempty()) {
-        int v = Q.pop();
-        r[v] = pr;    // set r ; we already know/assume that u[v] == -1
+    const unsigned r_seeds = Q.size();
+    candidates = L;
+    candidates -= R;
+    for (unsigned i = 0; i < Q.size(); ++i) {
+        const int v = Q[i];
+        setR(v, pr); // set r ; we already know/assume that u[v] == -1
         // L[v] = false; // remove from L
-        attractVertices(pl, v, R, L, L);
+        attractVertices(pl, v, R);
     }
+    finishSeeds(pl, R, r_seeds);
+    Q.clear();
 
 #ifndef NDEBUG
     if (trace >= 2) {
@@ -384,17 +493,18 @@ PPQSolver::solve(int vtop, const int pr, const int prc, const int pe, const int 
     }
     // */
 
-    // make a local copy of R, because R/L can be destroyed in the recursion
-    bitset Z(R);
-
     // compute next vtop (for subgame) and the next priority
+    if (!anyUpTo(pr-1)) return; // subgame is actually empty
     int next_vtop = vtop;
     while (next_vtop >= 0 and (!G[next_vtop] or r[next_vtop] >= pr or u[next_vtop] >= pr)) next_vtop--;
     if (next_vtop == -1) return; // subgame is actually empty
     const int subpr = r[next_vtop];
 
-    // run recursively
-    solve(vtop, subpr, pr, pe, po);
+    // make a local copy of R, because R/L can be destroyed in the recursion
+    bitset Z(R);
+
+    // run recursively (the top of the subgame is next_vtop)
+    solve(next_vtop, subpr, pr, pe, po);
 
 #ifndef NDEBUG
     if (trace >= 2) {
@@ -402,26 +512,33 @@ PPQSolver::solve(int vtop, const int pr, const int prc, const int pe, const int 
     }
 #endif
 
+    // if the recursion emptied G, then nothing below changes anything:
+    // Und, the attraction to U and the reset only touch vertices in G
+    if (!anyUpTo(INT_MAX)) return; // empty game, bye
+
     // Now we must first perform Und
     // There may be a lower u. If same pl pr, then merge with our u. If different pl pr, reset.
     // There may be a lower r. If other pl, then merge to our u
 
-    for (int v = vtop; v >= 0; v--) {
+    // Only the vertices in a lower u, and in a lower r if subpr is of the other player,
+    // change here, so we skip this when there are none.
+    const auto lowu = uprios.find_first(), lowr = rprios.find_first();
+    const bool und = (lowu != bitset::npos and (int)lowu < pr) or
+                     ((subpr&1) != pl and lowr != bitset::npos and (int)lowr < pr);
+    for (int v = und ? vtop : -1; v >= 0; v--) {
         if (u[v] != -1 and u[v] < pr) {
             // lower u
             if ((u[v]&1) == pl) {
                 // same pl pr, so merge
-                u[v] = pr;
+                setU(v, pr);
             } else {
                 // other pl pr, so reset
-                u[v] = -1;
-                r[v] = priority(v);
+                setR(v, priority(v));
                 str[v] = -1;
             }
         } else if ((subpr&1)!=pl and r[v] != -1 and r[v] < pr) {
             // it's a lower other pl r, merge to our u
-            r[v] = -1;
-            u[v] = pr;
+            setU(v, pr);
         }
     }
 
@@ -457,12 +574,16 @@ PPQSolver::solve(int vtop, const int pr, const int prc, const int pe, const int 
     } 
 
     // Attract to U from L
-    while (Q.nonempty()) {
-        int v = Q.pop();
-        u[v] = pr;
-        r[v] = -1;
-        attractVertices(1-pl, v, U, L, L);
+    const unsigned u_seeds = Q.size();
+    candidates = L;
+    candidates -= U;
+    for (unsigned i = 0; i < Q.size(); ++i) {
+        const int v = Q[i];
+        setU(v, pr);
+        attractVertices(1-pl, v, U);
     }
+    finishSeeds(1-pl, U, u_seeds);
+    Q.clear();
 
     // Update R and L
     R -= U;
@@ -492,14 +613,14 @@ PPQSolver::solve(int vtop, const int pr, const int prc, const int pe, const int 
     }
 
     if (reset_R) {
-        // reset everything with r <= pr
-        for (auto v = vtop; v >= 0; v--) {
+        // reset everything with r <= pr (if there is anything)
+        const auto low = rprios.find_first();
+        for (int v = (low != bitset::npos and (int)low <= pr) ? vtop : -1; v >= 0; v--) {
             if (r[v] != -1 && r[v] <= pr) {
 #ifndef NDEBUG
                 if (trace >= 2) logger << "reset " << label_vertex(v) << std::endl;
 #endif
-                r[v] = priority(v);
-                u[v] = -1;
+                setR(v, priority(v));
                 str[v] = -1;
             }
         }
@@ -511,6 +632,7 @@ PPQSolver::solve(int vtop, const int pr, const int prc, const int pe, const int 
     }
 
     // move vtop then expand right side of the universal tree
+    if (!anyUpTo(pr)) return; // and we're done, there's nothing left
     while (vtop >= 0 and (!G[vtop] or r[vtop] > pr or u[vtop] > pr)) vtop--;
     if (vtop == -1) return; // and we're done, there's nothing left
 
@@ -536,10 +658,21 @@ PPQSolver::run()
     u = new int[nodecount()];
     std::fill(u, u+nodecount(), -1);
 
+    // the sizes of the regions (vertices are sorted by priority)
+    const int maxprio = nodecount() ? priority(nodecount()-1) : 0;
+    rsize.assign(maxprio+1, 0);
+    usize.assign(maxprio+1, 0);
+    rprios.resize(maxprio+1);
+    uprios.resize(maxprio+1);
+    for (int v=0; v<nodecount(); v++) {
+        if (!disabled[v]) enter(v);
+    }
+
     Q.resize(nodecount());
     L.resize(nodecount());
     R.resize(nodecount());
     U.resize(nodecount());
+    candidates.resize(nodecount());
 
     W0.resize(nodecount());
     W1.resize(nodecount());
@@ -549,6 +682,10 @@ PPQSolver::run()
     G.flip();
 
     if (G.any()) {
+        // buckets by rank for the maximization after a promotion (vertices are sorted by priority)
+        rank_first.assign(2 * (size_t)maxprio + 2, -1);
+        rank_next.resize(nodecount());
+
         solve(nodecount()-1, r[G.find_last()], INT_MAX, nodecount(), nodecount()); // caller has INT_MAX priority...
     }
 
@@ -596,6 +733,8 @@ PPQSolver::run()
 #endif
 
     delete[] str;
+    delete[] r;
+    delete[] u;
 }
 
 }

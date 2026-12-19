@@ -25,6 +25,9 @@ namespace pg {
 
 /**
  * Parse a .pg file
+ *
+ * The parsers read the stream in large blocks, so they may consume input after the end
+ * of the game: do not read anything else from the same stream afterwards.
  */
 class PGParser
 {
@@ -32,13 +35,14 @@ public:
     PGParser() = delete;
 
     /**
-     * Parse a pgsolver game.
+     * Parse a pgsolver game. Throws std::runtime_error for a repeated edge.
      */
     static Game parse_pgsolver(std::istream &in, bool removeBadLoops);
 
     /**
      * Parse a pgsolver game. This version can handle priorities above INT_MAX, such as the mlsolver benchmarks.
      * It does this by renumbering (compressing) the priorities afterwards.
+     * Throws std::runtime_error for a repeated edge.
      */
     static Game parse_pgsolver_renumber(std::istream &in, bool removeBadLoops);
 };

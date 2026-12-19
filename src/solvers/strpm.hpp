@@ -21,7 +21,9 @@
 
 #include <vector>
 #include <cstdint>
+#if __has_include(<boost/container/small_vector.hpp>)
 #include <boost/container/small_vector.hpp>
+#endif
 
 namespace pg {
 
@@ -32,17 +34,37 @@ namespace pg {
 // allocation-free on the common (small) case; larger measures spill to the heap
 // transparently. This removes the per-node heap allocations and whole-vector
 // copies that dominated the scalar solver's cost.
+#if __has_include(<boost/container/small_vector.hpp>)
 inline constexpr std::size_t STRPM_INLINE = 16;
 using BitVec = boost::container::small_vector<uint8_t, STRPM_INLINE>;
 using LevVec = boost::container::small_vector<int, STRPM_INLINE>;
 
-class STRPMSolver : public Solver
+#else
+using BitVec = std::vector<uint8_t>;
+using LevVec = std::vector<int>;
+#endif
+
+class STRPMBase : public Solver
+{
+public:
+    using Solver::Solver;
+    bool parseOptions(std::string& options) override;
+
+protected:
+    enum class Order { Ratio, Approx, Size };
+    Order order = Order::Ratio;
+    bool always_reset = false;
+    void search(int max_k, int max_t);
+    virtual void run(int t_val, int k_val, int depth, int player) = 0;
+};
+
+class STRPMSolver : public STRPMBase
 {
 public:
     STRPMSolver(Oink& oink, Game& game);
     virtual ~STRPMSolver();
 
-    virtual void run();
+    void run() override;
 
 protected:
     /**
@@ -67,8 +89,6 @@ protected:
     uintqueue Q;
     bitset dirty;
     bitset unstable;
-
-    bool always_reset = false;
 
     int *cap; // caps!
     uint64_t *lift_counters;
@@ -125,10 +145,10 @@ protected:
         return node;
     }
 
-    int lift_count = 0;
-    int lift_attempt = 0;
+    uint64_t lift_count = 0;
+    uint64_t lift_attempt = 0;
 
-    void run(int t_val, int k_val, int depth, int player);
+    void run(int t_val, int k_val, int depth, int player) override;
 };
 
 class NaiveSTRPMSolver : public STRPMSolver

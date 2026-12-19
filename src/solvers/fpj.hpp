@@ -35,6 +35,10 @@ public:
     void runSeq(void);
 
     virtual void run();
+
+private:
+    template<bool ReuseWitness, bool SkipCleanResets, bool PreserveBatch>
+    void solveSeq(bool greedy);
 };
 
 class FPJGSolver : public FPJSolver

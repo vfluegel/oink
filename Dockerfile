@@ -8,7 +8,7 @@ COPY ./cmake/ /oink/cmake/
 WORKDIR /oink/build/
 RUN apt-get update; apt-get install -y cmake
 RUN apt-get install -y libboost-all-dev --no-install-recommends
-RUN cmake -DCMAKE_BUILD_TYPE=Release ..
+RUN cmake -DCMAKE_BUILD_TYPE=Release -DOINK_BUILD_EXAMPLES=OFF ..
 RUN make solve oink
 
 FROM ubuntu:noble AS runtime

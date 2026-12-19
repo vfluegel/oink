@@ -435,6 +435,7 @@ QPTSolver::liftloop()
         }
     }
 
+#ifndef NDEBUG
     /**
      * Report final state.
      */
@@ -456,6 +457,7 @@ QPTSolver::liftloop()
             logger << std::endl;
         }
     }
+#endif
 
     /**
      * Derive strategies, mark as solved (only for opponent).
@@ -560,8 +562,8 @@ QPTSolver::run()
     if (bounded) {
         int i;
         for (i=1; i<=big_k; i++) {
-            long _l = lift_count, _a = lift_attempt;
-            uint64_t _c = game.count_unsolved();
+            uint64_t _l = lift_count, _a = lift_attempt;
+            uint64_t _c = count_unsolved();
             uint64_t c = _c;
 
             /*if (i <= k0)*/ {
@@ -572,7 +574,7 @@ QPTSolver::run()
                 goal = goal0;
                 liftloop();
 
-                c = game.count_unsolved();
+                c = count_unsolved();
                 logger << "after even with k=" << k << ", " << std::setw(9) << lift_count-_l << " lifts, " << std::setw(9) << lift_attempt-_a << " lift attempts, " << c << " unsolved left." << std::endl;
                 if (c == 0) break;
 
@@ -588,7 +590,7 @@ QPTSolver::run()
                 goal = goal1;
                 liftloop();
 
-                c = game.count_unsolved();
+                c = count_unsolved();
                 logger << "after odd  with k=" << k << ", " << std::setw(9) << lift_count-_l << " lifts, " << std::setw(9) << lift_attempt-_a << " lift attempts, " << c << " unsolved left." << std::endl;
                 if (c == 0) break;
 
@@ -606,7 +608,7 @@ QPTSolver::run()
         goal = goal1;
         liftloop();
 
-        uint64_t c = game.count_unsolved();
+        uint64_t c = count_unsolved();
         logger << "after odd, " << lift_count << " lifts, " << lift_attempt << " lift attempts, " << c << " unsolved left." << std::endl;
 
         if (c != 0) {
@@ -629,7 +631,7 @@ QPTSolver::run()
         goal = goal0;
         liftloop();
 
-        uint64_t c = game.count_unsolved();
+        uint64_t c = count_unsolved();
         logger << "after even, " << lift_count << " lifts, " << lift_attempt << " lift attempts, " << c << " unsolved left." << std::endl;
 
         if (c != 0) {
